@@ -80,20 +80,35 @@ def _c(text: str, code: str) -> str:
 def _tool_dirs() -> tuple[Path, ...]:
     prefix = Path(os.environ.get("PREFIX", "/data/data/com.termux/files/usr"))
     custom = os.environ.get("AUTOPATCH_TOOLS_DIR", "").strip()
+    repo_root = Path(__file__).resolve().parent.parent
+    cwd = Path.cwd()
+
     items: list[Path] = []
     if custom:
         items.append(Path(custom))
     items.extend(
         [
+            repo_root / "Tools",
+            repo_root / "tools",
+            cwd / "Tools",
+            cwd / "tools",
             prefix / "share/auto-patch/tools",
             prefix / "share/java",
             prefix / "lib",
             Path.home() / ".local/share/auto-patch/tools",
-            Path.cwd() / "tools",
-            Path.cwd(),
+            repo_root,
+            cwd,
         ]
     )
-    return tuple(items)
+
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for p in items:
+        key = str(p.resolve()) if p.exists() else str(p)
+        if key not in seen:
+            seen.add(key)
+            unique.append(p)
+    return tuple(unique)
 
 
 def _clear_screen() -> None:
