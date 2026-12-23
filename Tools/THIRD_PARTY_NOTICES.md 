@@ -1,0 +1,29 @@
+Third-Party Notices
+
+This project includes third-party software. The following component is distributed under its respective open-source license.
+
+APKEditor
+
+- Project: APKEditor
+- Author / Project: REAndroid
+- Version: V1.4.9
+- License: Apache License 2.0
+- Source: https://github.com/REAndroid/APKEditor
+- Release: https://github.com/REAndroid/APKEditor/releases/tag/V1.4.9
+- Included file: "Tools/APKEditor.jar"
+
+Copyright and License
+
+APKEditor is licensed under the Apache License, Version 2.0.
+
+Copyright and attribution notices from the original project are retained.
+
+A copy of the Apache License 2.0 is available at:
+
+https://www.apache.org/licenses/LICENSE-2.0
+
+The original license terms apply to APKEditor. This project is not affiliated with or endorsed by the APKEditor project or its contributors.
+
+Modifications
+
+The APKEditor binary included in this project is the official V1.4.9 release. No modifications to the binary are claimed.

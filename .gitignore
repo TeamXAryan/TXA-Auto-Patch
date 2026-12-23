@@ -1,0 +1,28 @@
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Temporary files
+*.tmp
+*.log
+temp/
+tmp/
+
+# Build files
+build/
+dist/
+*.egg-info/
+
+# Local configuration
+.env
+.env.*
+
+# Generated APK files
+*_unsigned_mod.apk

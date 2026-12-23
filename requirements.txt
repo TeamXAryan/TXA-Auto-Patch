@@ -1,0 +1,4 @@
+
+# TXA Auto Patch - Python Dependencies
+# No third-party Python packages required.
+# Uses Python Standard Library only.
