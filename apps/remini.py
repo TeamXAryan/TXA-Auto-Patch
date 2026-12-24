@@ -46,14 +46,22 @@ _PATCH_TRIGGERS = (b"isPro", b"isSubscribed")
 _METHOD_PATTERNS = (
     (
         re.compile(
-            r"(\.method[^\n]*(?:isPro|isSubscribed)[^\n]*\n(?:[^\n]*\n){0,8}?\s*)const/4\s+(v\d+),\s*0x0"
+            r"(\.method[^\n]*(?:isPro|isSubscribed)[^\n]*\n(?:[^\n]*\n){0,6}?\s*)const/4\s+(v\d+),\s*0x0"
         ),
         r"\1const/4 \2, 0x1",
     ),
 )
-_MAX_DEX_BYTES = int(os.environ.get("TXA_MAX_DEX_MB", "24")) * 1024 * 1024
-_DEX_TIMEOUT_SEC = float(os.environ.get("TXA_DEX_TIMEOUT_SEC", "180"))
-_MERGE_TIMEOUT_SEC = float(os.environ.get("TXA_MERGE_TIMEOUT_SEC", "300"))
+
+_MAX_DEX_BYTES = int(os.environ.get("TXA_MAX_DEX_MB", "16")) * 1024 * 1024
+_MAX_CANDIDATE_DEX = int(os.environ.get("TXA_MAX_CANDIDATE_DEX", "6"))
+_DEX_TIMEOUT_SEC = float(os.environ.get("TXA_DEX_TIMEOUT_SEC", "75"))
+_MERGE_TIMEOUT_SEC = float(os.environ.get("TXA_MERGE_TIMEOUT_SEC", "120"))
+_FAST_SKIP_ALIGN = os.environ.get("TXA_SKIP_ALIGN", "0").strip() in ("1", "true", "yes")
+_FAST_SKIP_HASH = os.environ.get("TXA_SKIP_HASH", "0").strip() in ("1", "true", "yes")
+_CACHE_DIR = Path(
+    os.environ.get("TXA_CACHE_DIR", "")
+    or (Path(os.environ.get("PREFIX", "/data/data/com.termux/files/usr")) / "tmp/txa_cache")
+)
 
 
 @dataclass
@@ -74,10 +82,16 @@ def _emit(cb: ProgressCallback | None, pct: int, stage: str, detail: str) -> Non
         cb(max(0, min(100, int(pct))), stage, detail)
 
 
+def _quick_fingerprint(path: Path) -> str:
+    st = path.stat()
+    raw = f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8", errors="ignore")
+    return hashlib.sha1(raw).hexdigest()[:16]
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        for chunk in iter(lambda: handle.read(4 * 1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -157,6 +171,7 @@ def _java_cmd(jar_path: Path, args: list[str], heap: str = "512m") -> list[str]:
         java_bin,
         "-XX:+UseSerialGC",
         "-XX:TieredStopAtLevel=1",
+        "-Xms128m",
         f"-Xmx{heap}",
         "-jar",
         str(jar_path),
@@ -174,6 +189,12 @@ def _merge_bundle_if_needed(
     if suffix == ".apk":
         return input_path
 
+    _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cached_apk = _CACHE_DIR / f"{input_path.stem}_{_quick_fingerprint(input_path)}_merged.apk"
+    if cached_apk.is_file() and cached_apk.stat().st_size > 0:
+        _emit(cb, 25, "Cache", "Using cached merged APK")
+        return cached_apk
+
     _emit(cb, 15, "Bundle", f"Detecting {suffix} bundle format")
     apkeditor_jar = _find_jar(("apkeditor",))
     merged_apk = work_dir / f"{input_path.stem}_merged.apk"
@@ -189,33 +210,41 @@ def _merge_bundle_if_needed(
             timeout=_MERGE_TIMEOUT_SEC,
         )
         if proc is not None and proc.returncode == 0 and merged_apk.is_file():
+            try:
+                shutil.copy2(merged_apk, cached_apk)
+            except OSError:
+                pass
             return merged_apk
 
-    _emit(cb, 28, "Fallback", "Extracting base APK from bundle archive")
+    _emit(cb, 28, "Fallback", "Extracting largest APK from bundle")
     extract_dir = work_dir / "bundle_extract"
     extract_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(input_path, "r") as zf:
-        zf.extractall(extract_dir)
-
-    apks = sorted(
-        extract_dir.rglob("*.apk"),
-        key=lambda p: p.stat().st_size,
-        reverse=True,
-    )
-    if not apks:
-        raise FileNotFoundError("Bundle archive-এর ভেতরে কোনো .apk পাওয়া যায়নি।")
-    shutil.copy2(apks[0], merged_apk)
+        apk_members = [m for m in zf.infolist() if m.filename.lower().endswith(".apk")]
+        if not apk_members:
+            raise FileNotFoundError("Bundle archive-এর ভেতরে কোনো .apk পাওয়া যায়নি।")
+        best = max(apk_members, key=lambda m: m.file_size)
+        zf.extract(best, extract_dir)
+        extracted_apk = extract_dir / best.filename
+        shutil.copy2(extracted_apk, merged_apk)
     return merged_apk
 
 
-def _dex_has_candidate(dex_path: Path) -> bool:
-    if not dex_path.is_file() or dex_path.stat().st_size > _MAX_DEX_BYTES:
-        return False
+def _stream_has_triggers(zf: zipfile.ZipFile, name: str) -> bool:
     try:
-        data = dex_path.read_bytes()
-    except OSError:
+        with zf.open(name, "r") as fh:
+            tail = b""
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                buf = tail + chunk
+                if any(tok in buf for tok in _PATCH_TRIGGERS):
+                    return True
+                tail = buf[-32:]
+    except Exception:
         return False
-    return any(tok in data for tok in _PATCH_TRIGGERS)
+    return False
 
 
 def _patch_smali_tree(smali_root: Path) -> int:
@@ -236,48 +265,57 @@ def _patch_smali_tree(smali_root: Path) -> int:
     return replacements
 
 
-def _repack_apk_clean(
+def _repack_apk_fast(
     working_apk: Path,
     patched_dex_map: dict[str, Path],
     dest_apk: Path,
 ) -> None:
     with zipfile.ZipFile(working_apk, "r") as zin, zipfile.ZipFile(
-        dest_apk, "w"
+        dest_apk, "w", allowZip64=True
     ) as zout:
         written: set[str] = set()
         for item in zin.infolist():
             name = item.filename
-            if name.startswith("META-INF/"):
+            if name.startswith("META-INF/") or name in patched_dex_map:
                 continue
-            if name in patched_dex_map:
-                continue
-            compress = (
-                zipfile.ZIP_STORED
-                if name.startswith(_STORED_PREFIXES)
-                else zipfile.ZIP_DEFLATED
+            is_stored = item.compress_type == zipfile.ZIP_STORED or name.startswith(
+                _STORED_PREFIXES
             )
-            data = zin.read(name)
+            compress = zipfile.ZIP_STORED if is_stored else zipfile.ZIP_DEFLATED
             info = zipfile.ZipInfo(filename=name, date_time=item.date_time)
             info.compress_type = compress
             info.external_attr = item.external_attr
-            zout.writestr(info, data)
+            if is_stored:
+                # Preserve exact bytes without re-compressing
+                with zin.open(item, "r") as src:
+                    zout.writestr(info, src.read())
+            else:
+                # Fast deflate level 1 for mobile Termux speed
+                with zin.open(item, "r") as src:
+                    data = src.read()
+                zout.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
             written.add(name)
 
         for dex_name, dex_file in sorted(patched_dex_map.items()):
             if dex_name in written or not dex_file.is_file():
                 continue
-            zout.write(dex_file, arcname=dex_name, compress_type=zipfile.ZIP_DEFLATED)
+            zout.write(
+                dex_file,
+                arcname=dex_name,
+                compress_type=zipfile.ZIP_DEFLATED,
+                compresslevel=1,
+            )
 
 
 def _align_to_output(src_apk: Path, dst_apk: Path) -> tuple[Path, bool]:
     dst_apk.parent.mkdir(parents=True, exist_ok=True)
-    zipalign_bin = shutil.which("zipalign")
     staged_dst = dst_apk.with_suffix(dst_apk.suffix + ".tmp")
+    zipalign_bin = None if _FAST_SKIP_ALIGN else shutil.which("zipalign")
 
     if zipalign_bin:
         proc = _run_cmd(
             [zipalign_bin, "-p", "-f", "4", str(src_apk), str(staged_dst)],
-            timeout=120,
+            timeout=60,
         )
         if proc is not None and proc.returncode == 0 and staged_dst.is_file():
             os.replace(staged_dst, dst_apk)
@@ -299,18 +337,17 @@ def run_mod(
         return {"ok": False, "error": f"Input file not found: {input_path}"}
 
     no_sign = bool(OUTPUT_SETTINGS.get("no_sign", True))
-    verify_hash = bool(OUTPUT_SETTINGS.get("verify_output_hash", True))
+    verify_hash = bool(OUTPUT_SETTINGS.get("verify_output_hash", True)) and not _FAST_SKIP_HASH
     out_suffix = str(PROFILE.get("output_suffix", "_unsigned_mod.apk"))
     output_apk = input_path.parent / f"{input_path.stem}{out_suffix}"
 
     java_bin = shutil.which("java")
     baksmali_jar = _find_jar(("baksmali",))
     smali_jar = _find_jar(("smali",), exclude=("baksmali",))
-    apktool_jar = _find_jar(("apktool",))
 
     tmp_root = Path(tempfile.mkdtemp(prefix="txa_remini_"))
     try:
-        _emit(progress_callback, 5, "Init", "Preparing workspace")
+        _emit(progress_callback, 5, "Init", "Preparing fast workspace")
         working_apk = _merge_bundle_if_needed(
             input_path, tmp_root, java_bin, progress_callback
         )
@@ -328,22 +365,27 @@ def run_mod(
             dex_dir.mkdir(parents=True, exist_ok=True)
             smali_out.mkdir(parents=True, exist_ok=True)
 
-            _emit(progress_callback, 45, "Extract", "Scanning DEX entries")
+            _emit(progress_callback, 45, "Scan", "Streaming DEX trigger check")
+            candidates: list[str] = []
             with zipfile.ZipFile(working_apk, "r") as zin:
-                dex_names = sorted(
-                    n for n in zin.namelist() if re.fullmatch(r"classes\d*\.dex", n)
+                dex_infos = sorted(
+                    (
+                        info
+                        for info in zin.infolist()
+                        if re.fullmatch(r"classes\d*\.dex", info.filename)
+                    ),
+                    key=lambda i: i.file_size,
                 )
-                candidates: list[str] = []
-                for name in dex_names:
-                    info = zin.getinfo(name)
+                for info in dex_infos:
                     if info.file_size > _MAX_DEX_BYTES:
                         skipped_dex += 1
                         continue
-                    extracted = Path(zin.extract(name, dex_dir))
-                    if _dex_has_candidate(extracted):
-                        candidates.append(name)
-                    else:
-                        extracted.unlink(missing_ok=True)
+                    if _stream_has_triggers(zin, info.filename):
+                        candidates.append(info.filename)
+                        if len(candidates) >= _MAX_CANDIDATE_DEX:
+                            break
+                for name in candidates:
+                    zin.extract(name, dex_dir)
 
             total = len(candidates)
             if total == 0:
@@ -402,11 +444,11 @@ def run_mod(
 
                     shutil.rmtree(target_dir, ignore_errors=True)
 
-            _emit(progress_callback, 86, "Repack", "Stripping META-INF & repacking")
-            _repack_apk_clean(working_apk, patched_dex_map, staged_apk)
+            _emit(progress_callback, 86, "Repack", "Fast repacking (level 1)")
+            _repack_apk_fast(working_apk, patched_dex_map, staged_apk)
         else:
-            _emit(progress_callback, 86, "Repack", "Stripping META-INF")
-            _repack_apk_clean(working_apk, {}, staged_apk)
+            _emit(progress_callback, 86, "Repack", "Fast passthrough repack")
+            _repack_apk_fast(working_apk, {}, staged_apk)
 
         _emit(progress_callback, 94, "Align", "Aligning APK")
         final_apk, aligned = _align_to_output(staged_apk, output_apk)
@@ -418,8 +460,6 @@ def run_mod(
             notes += " • aligned"
         if skipped_dex:
             notes += f" • skipped {skipped_dex} DEX"
-        if apktool_jar and mode == "archive-passthrough":
-            notes += " • apktool ready"
 
         summary = BuildSummary(
             app_name=str(PROFILE.get("name", "Remini")),
