@@ -52,14 +52,18 @@ _METHOD_PATTERNS = (
     ),
 )
 
+_SIG_EXACT_NAMES = {"META-INF/MANIFEST.MF"}
+_SIG_SUFFIXES = (".SF", ".RSA", ".DSA", ".EC")
+_SIG_PREFIXES = ("META-INF/SIGN.", "META-INF/ANDROID.")
+
 _MAX_DEX_BYTES = int(os.environ.get("TXA_MAX_DEX_MB", "16")) * 1024 * 1024
 _MAX_CANDIDATE_DEX = int(os.environ.get("TXA_MAX_CANDIDATE_DEX", "6"))
 _DEX_TIMEOUT_SEC = float(os.environ.get("TXA_DEX_TIMEOUT_SEC", "75"))
 _MERGE_TIMEOUT_SEC = float(os.environ.get("TXA_MERGE_TIMEOUT_SEC", "120"))
-_FAST_SKIP_ALIGN = os.environ.get("TXA_SKIP_ALIGN", "0").strip() in ("1", "true", "yes")
-_FAST_SKIP_HASH = os.environ.get("TXA_SKIP_HASH", "0").strip() in ("1", "true", "yes")
+_FAST_SKIP_ALIGN = os.environ.get("TXA_SKIP_ALIGN", "0").strip().lower() in ("1", "true", "yes")
+_FAST_SKIP_HASH = os.environ.get("TXA_SKIP_HASH", "0").strip().lower() in ("1", "true", "yes")
 _CACHE_DIR = Path(
-    os.environ.get("TXA_CACHE_DIR", "")
+    os.environ.get("TXA_CACHE_DIR", "").strip()
     or (Path(os.environ.get("PREFIX", "/data/data/com.termux/files/usr")) / "tmp/txa_cache")
 )
 
@@ -265,6 +269,20 @@ def _patch_smali_tree(smali_root: Path) -> int:
     return replacements
 
 
+def _is_signature_entry(name: str) -> bool:
+    if not name.startswith("META-INF/"):
+        return False
+    if name.startswith("META-INF/services/"):
+        return False
+    upper = name.upper()
+    if upper in _SIG_EXACT_NAMES or upper.startswith(_SIG_PREFIXES):
+        return True
+    remainder = name[len("META-INF/") :]
+    if "/" not in remainder and upper.endswith(_SIG_SUFFIXES):
+        return True
+    return False
+
+
 def _repack_apk_fast(
     working_apk: Path,
     patched_dex_map: dict[str, Path],
@@ -276,24 +294,27 @@ def _repack_apk_fast(
         written: set[str] = set()
         for item in zin.infolist():
             name = item.filename
-            if name.startswith("META-INF/") or name in patched_dex_map:
+            if item.is_dir():
                 continue
+            if _is_signature_entry(name) or name in patched_dex_map:
+                continue
+
             is_stored = item.compress_type == zipfile.ZIP_STORED or name.startswith(
                 _STORED_PREFIXES
             )
             compress = zipfile.ZIP_STORED if is_stored else zipfile.ZIP_DEFLATED
+
             info = zipfile.ZipInfo(filename=name, date_time=item.date_time)
             info.compress_type = compress
             info.external_attr = item.external_attr
+
+            with zin.open(item, "r") as src:
+                data = src.read()
+
             if is_stored:
-                # Preserve exact bytes without re-compressing
-                with zin.open(item, "r") as src:
-                    zout.writestr(info, src.read())
+                zout.writestr(info, data)
             else:
-                # Fast deflate level 1 for mobile Termux speed
-                with zin.open(item, "r") as src:
-                    data = src.read()
-                zout.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
+                zout.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
             written.add(name)
 
         for dex_name, dex_file in sorted(patched_dex_map.items()):
@@ -303,7 +324,6 @@ def _repack_apk_fast(
                 dex_file,
                 arcname=dex_name,
                 compress_type=zipfile.ZIP_DEFLATED,
-                compresslevel=1,
             )
 
 
@@ -444,7 +464,7 @@ def run_mod(
 
                     shutil.rmtree(target_dir, ignore_errors=True)
 
-            _emit(progress_callback, 86, "Repack", "Fast repacking (level 1)")
+            _emit(progress_callback, 86, "Repack", "Fast repacking (META-INF/services kept)")
             _repack_apk_fast(working_apk, patched_dex_map, staged_apk)
         else:
             _emit(progress_callback, 86, "Repack", "Fast passthrough repack")
@@ -455,7 +475,7 @@ def run_mod(
 
         sha = _sha256_file(final_apk) if verify_hash else ""
         elapsed = round(time.monotonic() - start_ts, 2)
-        notes = f"Elapsed: {elapsed}s • META-INF stripped"
+        notes = f"Elapsed: {elapsed}s • sig stripped (services kept)"
         if aligned:
             notes += " • aligned"
         if skipped_dex:
