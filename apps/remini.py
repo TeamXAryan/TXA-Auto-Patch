@@ -42,24 +42,24 @@ PROFILE = get_profile_by_id("remini") or {
 }
 
 _STORED_PREFIXES = ("resources.arsc", "lib/", "assets/dexopt/")
-_PATCH_TRIGGERS = (b"isPro", b"isSubscribed")
-_METHOD_PATTERNS = (
-    (
-        re.compile(
-            r"(\.method[^\n]*(?:isPro|isSubscribed)[^\n]*\n(?:[^\n]*\n){0,6}?\s*)const/4\s+(v\d+),\s*0x0"
-        ),
-        r"\1const/4 \2, 0x1",
-    ),
+_PATCH_TRIGGERS = (b"isFreeUser", b"SettingsJsonAdapter")
+
+_CHECK_CAST_BOOL_RE = re.compile(
+    r"(?m)^(?P<indent>[ \t]*)check-cast\s+(?P<reg>[vp]\d+),\s*Ljava/lang/Boolean;\s*$"
+)
+_TARGET_CLASS_MARKERS = (
+    "Lcom/bendingspoons/oracle/models/SettingsJsonAdapter;",
+    "SettingsJsonAdapter",
 )
 
 _SIG_EXACT_NAMES = {"META-INF/MANIFEST.MF"}
 _SIG_SUFFIXES = (".SF", ".RSA", ".DSA", ".EC")
 _SIG_PREFIXES = ("META-INF/SIGN.", "META-INF/ANDROID.")
 
-_MAX_DEX_BYTES = int(os.environ.get("TXA_MAX_DEX_MB", "16")) * 1024 * 1024
-_MAX_CANDIDATE_DEX = int(os.environ.get("TXA_MAX_CANDIDATE_DEX", "6"))
-_DEX_TIMEOUT_SEC = float(os.environ.get("TXA_DEX_TIMEOUT_SEC", "75"))
-_MERGE_TIMEOUT_SEC = float(os.environ.get("TXA_MERGE_TIMEOUT_SEC", "120"))
+_MAX_DEX_BYTES = int(os.environ.get("TXA_MAX_DEX_MB", "64")) * 1024 * 1024
+_MAX_CANDIDATE_DEX = int(os.environ.get("TXA_MAX_CANDIDATE_DEX", "32"))
+_DEX_TIMEOUT_SEC = float(os.environ.get("TXA_DEX_TIMEOUT_SEC", "180"))
+_MERGE_TIMEOUT_SEC = float(os.environ.get("TXA_MERGE_TIMEOUT_SEC", "180"))
 _FAST_SKIP_ALIGN = os.environ.get("TXA_SKIP_ALIGN", "0").strip().lower() in ("1", "true", "yes")
 _FAST_SKIP_HASH = os.environ.get("TXA_SKIP_HASH", "0").strip().lower() in ("1", "true", "yes")
 _CACHE_DIR = Path(
@@ -169,7 +169,7 @@ def _run_cmd(
         return None
 
 
-def _java_cmd(jar_path: Path, args: list[str], heap: str = "512m") -> list[str]:
+def _java_cmd(jar_path: Path, args: list[str], heap: str = "768m") -> list[str]:
     java_bin = shutil.which("java") or "java"
     return [
         java_bin,
@@ -209,7 +209,7 @@ def _merge_bundle_if_needed(
             _java_cmd(
                 apkeditor_jar,
                 ["m", "-i", str(input_path), "-o", str(merged_apk)],
-                heap="768m",
+                heap="1g",
             ),
             timeout=_MERGE_TIMEOUT_SEC,
         )
@@ -245,9 +245,18 @@ def _stream_has_triggers(zf: zipfile.ZipFile, name: str) -> bool:
                 buf = tail + chunk
                 if any(tok in buf for tok in _PATCH_TRIGGERS):
                     return True
-                tail = buf[-32:]
+                tail = buf[-64:]
     except Exception:
         return False
+    return False
+
+
+def _is_target_smali(smali_file: Path, content: str) -> bool:
+    path_str = smali_file.as_posix()
+    if "SettingsJsonAdapter" in path_str:
+        return True
+    if any(marker in content for marker in _TARGET_CLASS_MARKERS) and "isFreeUser" in content:
+        return True
     return False
 
 
@@ -258,12 +267,53 @@ def _patch_smali_tree(smali_root: Path) -> int:
             content = smali_file.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        if "isPro" not in content and "isSubscribed" not in content:
+        if "isFreeUser" not in content and "SettingsJsonAdapter" not in smali_file.name:
             continue
-        updated = content
-        for regex, repl in _METHOD_PATTERNS:
-            updated, count = regex.subn(repl, updated)
-            replacements += count
+        if not _is_target_smali(smali_file, content):
+            continue
+
+        # Only patch boolean check-cast blocks inside methods referencing isFreeUser
+        def _replace_in_method(match: re.Match[str]) -> str:
+            nonlocal replacements
+            block = match.group(0)
+            if "isFreeUser" not in block:
+                return block
+
+            def _sub_cast(m: re.Match[str]) -> str:
+                nonlocal replacements
+                indent = m.group("indent")
+                reg = m.group("reg")
+                replacements += 1
+                return f"{indent}sget-object {reg}, Ljava/lang/Boolean;->TRUE:Ljava/lang/Boolean;"
+
+            return _CHECK_CAST_BOOL_RE.sub(_sub_cast, block)
+
+        method_re = re.compile(r"(?ms)^\.method\b.*?^\.end method\b")
+        updated = method_re.sub(_replace_in_method, content)
+
+        # Fallback: if a SettingsJsonAdapter file has no isFreeUser inside a method block
+        # but directly casts Boolean after a field read, patch check-cast Boolean lines.
+        if updated == content and "SettingsJsonAdapter" in smali_file.name:
+            lines = content.splitlines(keepends=True)
+            out_lines: list[str] = []
+            saw_free_user_ctx = False
+            for line in lines:
+                if "isFreeUser" in line:
+                    saw_free_user_ctx = True
+                m = _CHECK_CAST_BOOL_RE.match(line.rstrip("\r\n"))
+                if m and saw_free_user_ctx:
+                    indent = m.group("indent")
+                    reg = m.group("reg")
+                    ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                    out_lines.append(
+                        f"{indent}sget-object {reg}, Ljava/lang/Boolean;->TRUE:Ljava/lang/Boolean;{ending}"
+                    )
+                    replacements += 1
+                    saw_free_user_ctx = False
+                    continue
+                out_lines.append(line)
+            updated = "".join(out_lines)
+
         if updated != content:
             smali_file.write_text(updated, encoding="utf-8")
     return replacements
@@ -335,7 +385,7 @@ def _align_to_output(src_apk: Path, dst_apk: Path) -> tuple[Path, bool]:
     if zipalign_bin:
         proc = _run_cmd(
             [zipalign_bin, "-p", "-f", "4", str(src_apk), str(staged_dst)],
-            timeout=60,
+            timeout=90,
         )
         if proc is not None and proc.returncode == 0 and staged_dst.is_file():
             os.replace(staged_dst, dst_apk)
@@ -367,7 +417,7 @@ def run_mod(
 
     tmp_root = Path(tempfile.mkdtemp(prefix="txa_remini_"))
     try:
-        _emit(progress_callback, 5, "Init", "Preparing fast workspace")
+        _emit(progress_callback, 5, "Init", "Preparing workspace")
         working_apk = _merge_bundle_if_needed(
             input_path, tmp_root, java_bin, progress_callback
         )
@@ -385,7 +435,7 @@ def run_mod(
             dex_dir.mkdir(parents=True, exist_ok=True)
             smali_out.mkdir(parents=True, exist_ok=True)
 
-            _emit(progress_callback, 45, "Scan", "Streaming DEX trigger check")
+            _emit(progress_callback, 45, "Scan", "Searching DEX for isFreeUser / SettingsJsonAdapter")
             candidates: list[str] = []
             with zipfile.ZipFile(working_apk, "r") as zin:
                 dex_infos = sorted(
@@ -410,7 +460,7 @@ def run_mod(
             total = len(candidates)
             if total == 0:
                 mode = "archive-passthrough"
-                _emit(progress_callback, 82, "Skip", "No candidate DEX matched")
+                _emit(progress_callback, 82, "Skip", "No isFreeUser DEX matched")
             else:
                 for idx, dex_name in enumerate(candidates, start=1):
                     pct = 50 + int(((idx - 1) / total) * 32)
@@ -427,7 +477,7 @@ def run_mod(
                         _java_cmd(
                             baksmali_jar,
                             ["d", str(dex_path), "-o", str(target_dir)],
-                            heap="512m",
+                            heap="768m",
                         ),
                         timeout=_DEX_TIMEOUT_SEC,
                     )
@@ -452,7 +502,7 @@ def run_mod(
                         _java_cmd(
                             smali_jar,
                             ["a", str(target_dir), "-o", str(out_dex)],
-                            heap="512m",
+                            heap="768m",
                         ),
                         timeout=_DEX_TIMEOUT_SEC,
                     )
@@ -475,7 +525,7 @@ def run_mod(
 
         sha = _sha256_file(final_apk) if verify_hash else ""
         elapsed = round(time.monotonic() - start_ts, 2)
-        notes = f"Elapsed: {elapsed}s • sig stripped (services kept)"
+        notes = f"Elapsed: {elapsed}s • isFreeUser patch • services kept"
         if aligned:
             notes += " • aligned"
         if skipped_dex:
