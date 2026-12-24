@@ -41,6 +41,15 @@ PROFILE = get_profile_by_id("remini") or {
     "output_suffix": "_unsigned_mod.apk",
 }
 
+_STORED_PREFIXES = ("resources.arsc", "lib/", "assets/dexopt/")
+_PATCH_TRIGGERS = (b"isPro", b"isSubscribed", b"billing", b"subscription")
+_METHOD_PATTERNS = (
+    (
+        re.compile(r'(\.method[^\n]*(?:isPro|isSubscribed)[^\n]*\n(?:[^\n]*\n){0,8}?\s*)const/4\s+(v\d+),\s*0x0'),
+        r"\1const/4 \2, 0x1",
+    ),
+)
+
 
 @dataclass
 class BuildSummary:
@@ -55,9 +64,7 @@ class BuildSummary:
     notes: str = ""
 
 
-def _emit(
-    cb: ProgressCallback | None, pct: int, stage: str, detail: str
-) -> None:
+def _emit(cb: ProgressCallback | None, pct: int, stage: str, detail: str) -> None:
     if callable(cb):
         cb(pct, stage, detail)
 
@@ -150,6 +157,8 @@ def _merge_bundle_if_needed(
         proc = _run_cmd(
             [
                 java_bin,
+                "-XX:+UseSerialGC",
+                "-Xmx1g",
                 "-jar",
                 str(apkeditor_jar),
                 "m",
@@ -162,7 +171,6 @@ def _merge_bundle_if_needed(
         if proc.returncode == 0 and merged_apk.is_file():
             return merged_apk
 
-    # Fallback: extract largest base APK from zip/apks/xapk archive
     _emit(cb, 28, "Fallback", "Extracting base APK from bundle archive")
     extract_dir = work_dir / "bundle_extract"
     extract_dir.mkdir(parents=True, exist_ok=True)
@@ -180,30 +188,75 @@ def _merge_bundle_if_needed(
     return merged_apk
 
 
+def _dex_has_candidate(dex_path: Path) -> bool:
+    try:
+        data = dex_path.read_bytes()
+    except OSError:
+        return False
+    return any(tok in data for tok in _PATCH_TRIGGERS)
+
+
 def _patch_smali_tree(smali_root: Path) -> int:
     replacements = 0
-    patterns = [
-        (
-            re.compile(r'(\.method[^\n]*isPro[^\n]*\n(?:[^\n]*\n){0,8}?\s*)const/4\s+(v\d+),\s*0x0'),
-            r"\1const/4 \2, 0x1",
-        ),
-        (
-            re.compile(r'(\.method[^\n]*isSubscribed[^\n]*\n(?:[^\n]*\n){0,8}?\s*)const/4\s+(v\d+),\s*0x0'),
-            r"\1const/4 \2, 0x1",
-        ),
-    ]
     for smali_file in smali_root.rglob("*.smali"):
         try:
             content = smali_file.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
+        if "isPro" not in content and "isSubscribed" not in content:
+            continue
         updated = content
-        for regex, repl in patterns:
+        for regex, repl in _METHOD_PATTERNS:
             updated, count = regex.subn(repl, updated)
             replacements += count
         if updated != content:
             smali_file.write_text(updated, encoding="utf-8")
     return replacements
+
+
+def _repack_apk_clean(
+    working_apk: Path,
+    patched_dex_map: dict[str, Path],
+    dest_apk: Path,
+) -> None:
+    with zipfile.ZipFile(working_apk, "r") as zin, zipfile.ZipFile(
+        dest_apk, "w"
+    ) as zout:
+        written: set[str] = set()
+        for item in zin.infolist():
+            name = item.filename
+            if name.startswith("META-INF/"):
+                continue
+            if name in patched_dex_map:
+                continue
+            compress = (
+                zipfile.ZIP_STORED
+                if name.startswith(_STORED_PREFIXES)
+                else zipfile.ZIP_DEFLATED
+            )
+            data = zin.read(name)
+            info = zipfile.ZipInfo(filename=name, date_time=item.date_time)
+            info.compress_type = compress
+            info.external_attr = item.external_attr
+            zout.writestr(info, data)
+            written.add(name)
+
+        for dex_name, dex_file in sorted(patched_dex_map.items()):
+            if dex_name in written or not dex_file.is_file():
+                continue
+            zout.write(dex_file, arcname=dex_name, compress_type=zipfile.ZIP_DEFLATED)
+
+
+def _align_if_available(src_apk: Path, dst_apk: Path) -> Path:
+    zipalign_bin = shutil.which("zipalign")
+    if not zipalign_bin:
+        shutil.copy2(src_apk, dst_apk)
+        return dst_apk
+    proc = _run_cmd([zipalign_bin, "-p", "-f", "4", str(src_apk), str(dst_apk)])
+    if proc.returncode == 0 and dst_apk.is_file():
+        return dst_apk
+    shutil.copy2(src_apk, dst_apk)
+    return dst_apk
 
 
 def run_mod(
@@ -218,8 +271,7 @@ def run_mod(
     no_sign = bool(OUTPUT_SETTINGS.get("no_sign", True))
     verify_hash = bool(OUTPUT_SETTINGS.get("verify_output_hash", True))
     out_suffix = str(PROFILE.get("output_suffix", "_unsigned_mod.apk"))
-    out_dir = input_path.parent
-    output_apk = out_dir / f"{input_path.stem}{out_suffix}"
+    output_apk = input_path.parent / f"{input_path.stem}{out_suffix}"
 
     java_bin = shutil.which("java")
     baksmali_jar = _find_jar(("baksmali",))
@@ -228,11 +280,13 @@ def run_mod(
 
     tmp_root = Path(tempfile.mkdtemp(prefix="txa_remini_"))
     try:
-        _emit(cb := progress_callback, 5, "Init", "Preparing workspace")
-        working_apk = _merge_bundle_if_needed(input_path, tmp_root, java_bin, cb)
+        _emit(progress_callback, 5, "Init", "Preparing workspace")
+        working_apk = _merge_bundle_if_needed(input_path, tmp_root, java_bin, progress_callback)
 
         replacements = 0
         mode = "archive-passthrough"
+        patched_dex_map: dict[str, Path] = {}
+        staged_apk = tmp_root / "repacked.apk"
 
         if java_bin and baksmali_jar and smali_jar:
             mode = "dex-smali-patch"
@@ -241,60 +295,83 @@ def run_mod(
             dex_dir.mkdir(parents=True, exist_ok=True)
             smali_out.mkdir(parents=True, exist_ok=True)
 
-            _emit(cb, 45, "Extract", "Extracting DEX files from APK")
+            _emit(progress_callback, 45, "Extract", "Extracting DEX files")
             with zipfile.ZipFile(working_apk, "r") as zin:
-                dex_files = [n for n in zin.namelist() if re.fullmatch(r"classes\d*\.dex", n)]
-                for name in dex_files:
+                dex_names = sorted(
+                    n for n in zin.namelist() if re.fullmatch(r"classes\d*\.dex", n)
+                )
+                for name in dex_names:
                     zin.extract(name, dex_dir)
 
-            _emit(cb, 60, "Baksmali", "Disassembling DEX to Smali")
-            for idx, dex_name in enumerate(sorted(dex_files), start=1):
+            candidates = [n for n in dex_names if _dex_has_candidate(dex_dir / n)]
+            _emit(
+                progress_callback,
+                60,
+                "Baksmali",
+                f"Patching {len(candidates)}/{len(dex_names)} candidate DEX",
+            )
+
+            for dex_name in candidates:
                 dex_path = dex_dir / dex_name
                 target_dir = smali_out / dex_path.stem
                 proc = _run_cmd(
-                    [java_bin, "-jar", str(baksmali_jar), "d", str(dex_path), "-o", str(target_dir)]
-                )
-                if proc.returncode == 0:
-                    replacements += _patch_smali_tree(target_dir)
-
-            _emit(cb, 78, "Smali", "Assembling patched Smali back to DEX")
-            for sub in sorted(smali_out.iterdir()):
-                if not sub.is_dir():
-                    continue
-                out_dex = dex_dir / f"{sub.name}.dex"
-                proc = _run_cmd(
-                    [java_bin, "-jar", str(smali_jar), "a", str(sub), "-o", str(out_dex)]
+                    [
+                        java_bin,
+                        "-XX:+UseSerialGC",
+                        "-Xmx768m",
+                        "-jar",
+                        str(baksmali_jar),
+                        "d",
+                        str(dex_path),
+                        "-o",
+                        str(target_dir),
+                    ]
                 )
                 if proc.returncode != 0:
-                    mode = "archive-fallback"
-                    break
+                    continue
+                hits = _patch_smali_tree(target_dir)
+                if hits <= 0:
+                    continue
+                replacements += hits
+                out_dex = dex_dir / f"{target_dir.name}_patched.dex"
+                asm_proc = _run_cmd(
+                    [
+                        java_bin,
+                        "-XX:+UseSerialGC",
+                        "-Xmx768m",
+                        "-jar",
+                        str(smali_jar),
+                        "a",
+                        str(target_dir),
+                        "-o",
+                        str(out_dex),
+                    ]
+                )
+                if asm_proc.returncode == 0 and out_dex.is_file():
+                    patched_dex_map[dex_name] = out_dex
 
-            if mode == "dex-smali-patch":
-                _emit(cb, 90, "Repack", "Writing patched APK archive")
-                patched_dex_names = {p.name for p in dex_dir.glob("*.dex")}
-                with zipfile.ZipFile(working_apk, "r") as zin, zipfile.ZipFile(
-                    output_apk, "w", compression=zipfile.ZIP_DEFLATED
-                ) as zout:
-                    for item in zin.infolist():
-                        if item.filename in patched_dex_names:
-                            continue
-                        zout.writestr(item, zin.read(item.filename))
-                    for dex_file in sorted(dex_dir.glob("*.dex")):
-                        zout.write(dex_file, arcname=dex_file.name)
+            _emit(progress_callback, 85, "Repack", "Stripping old META-INF & repacking")
+            _repack_apk_clean(working_apk, patched_dex_map, staged_apk)
+        else:
+            _emit(progress_callback, 85, "Repack", "Stripping old META-INF")
+            _repack_apk_clean(working_apk, {}, staged_apk)
 
-        if not output_apk.is_file():
-            _emit(cb, 88, "Copy", "Copying optimized APK output")
-            shutil.copy2(working_apk, output_apk)
+        _emit(progress_callback, 94, "Align", "Aligning APK for V2/V3 signing")
+        _align_if_available(staged_apk, output_apk)
 
         sha = _sha256_file(output_apk) if verify_hash else ""
         elapsed = round(time.monotonic() - start_ts, 2)
-        notes = f"Elapsed: {elapsed}s"
+        notes = f"Elapsed: {elapsed}s • META-INF stripped"
+        if shutil.which("zipalign"):
+            notes += " • aligned"
         if apktool_jar and mode == "archive-passthrough":
-            notes += " • apktool available"
+            notes += " • apktool ready"
 
         summary = BuildSummary(
             app_name=str(PROFILE.get("name", "Remini")),
-            package_name=str(PROFILE.get("package_name", "com.bigwinepot.nwdn.international")),
+            package_name=str(
+                PROFILE.get("package_name", "com.bigwinepot.nwdn.international")
+            ),
             source_path=str(input_path),
             output_path=str(output_apk),
             mode=mode,
@@ -303,7 +380,7 @@ def run_mod(
             sha256=sha,
             notes=notes,
         )
-        _emit(cb, 100, "Done", f"Saved {output_apk.name}")
+        _emit(progress_callback, 100, "Done", f"Saved {output_apk.name}")
         return {
             "ok": True,
             "mode": mode,
