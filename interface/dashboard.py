@@ -60,8 +60,8 @@ def _txa_show_inshot_box() -> None:
     inner = 68
 
     msg = (
-        "Provide a merged/converted .apk file for InShot. "
-        ".apks files are not supported in InShot APK-only mode."
+        "Convert InShot from APKS to APK using MT Manager with Auto Sign OFF, "
+        "Then select the target app, open Function -> Kill Signature, and keep Enhanced Version ON."
     )
     words = msg.split()
     lines: list[str] = []
