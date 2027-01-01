@@ -42,6 +42,12 @@ APP_PROFILES: list[dict[str, Any]] = [
         "package_name": "com.camerasideas.instashot",
         "output_suffix": "_unsigned_mod.apk",
     },
+    {
+        "id": "pixellab",
+        "name": "PixelLab",
+        "package_name": "com.imaginstudio.imagetools.pixellab",
+        "output_suffix": "_unsigned_mod.apk",
+    },
 ]
 
 OUTPUT_SETTINGS: dict[str, Any] = {
@@ -55,9 +61,17 @@ def list_profiles() -> list[dict[str, Any]]:
     return [dict(item) for item in APP_PROFILES]
 
 
-def get_profile_by_id(profile_id: str) -> dict[str, Any] | None:
+def get_profile_by_id(profile_id: str | None) -> dict[str, Any] | None:
+    if not profile_id:
+        return None
     target = str(profile_id).strip().lower()
     for item in APP_PROFILES:
         if str(item.get("id", "")).strip().lower() == target:
             return dict(item)
     return None
+
+
+def get_output_settings() -> dict[str, Any]:
+    cfg = dict(OUTPUT_SETTINGS)
+    cfg["default_apk_dir"] = _default_apk_dir()
+    return cfg
