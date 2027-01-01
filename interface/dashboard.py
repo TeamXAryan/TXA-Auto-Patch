@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import os
+import re
 import shutil
 import sys
 import time
@@ -23,13 +24,11 @@ APP_NAME = "TXA AUTO PATCH"
 APP_TAGLINE = "Bundle Merge • Optimize • DEX Patch"
 APP_VERSION = "v1.0"
 
-
 MINI_BANNER = (
     "╔╦╗═╗ ╦╔═╗  ╔═╗╦ ╦╔╦╗╔═╗  ╔═╗╔═╗╔╦╗╔═╗╦ ╦\n"
     " ║ ╔╩╦╝╠═╣  ╠═╣║ ║ ║ ║ ║  ╠═╝╠═╣ ║ ║  ╠═╣\n"
     " ╩ ╩ ╚═╝ ╩  ╩ ╩╚═╝ ╩ ╚═╝  ╩  ╩ ╩ ╩ ╚═╝╩ ╩"
 )
-
 
 FALLBACK_PROFILES: list[dict[str, Any]] = [
     {
@@ -50,48 +49,75 @@ FALLBACK_PROFILES: list[dict[str, Any]] = [
         "package_name": "com.cricztv.app",
         "output_suffix": "_unsigned_mod.apk",
     },
+    {
+        "id": "pixellab",
+        "name": "PixelLab",
+        "package_name": "com.imaginstudio.imagetools.pixellab",
+        "output_suffix": "_unsigned_mod.apk",
+    },
 ]
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _visible_len(text: str) -> int:
+    return len(_ANSI_RE.sub("", text))
+
+
+def _use_color() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    try:
+        return sys.stdout.isatty()
+    except Exception:
+        return False
+
+
+def _c(text: str, code: str) -> str:
+    if not _use_color():
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def _box_row(content: str, width: int, border_code: str = "96;1") -> str:
+    inner = max(1, width - 2)
+    pad = max(0, inner - _visible_len(content))
+    return _c("│", border_code) + content + (" " * pad) + _c("│", border_code)
 
 
 def _txa_show_inshot_box() -> None:
     """Show the InShot patch guide when the InShot profile is selected."""
-    esc = chr(27)
-    nl = chr(10)
-    inner = 68
+    w = min(_term_width(), 72)
+    inner = max(36, w - 4)
 
     msg = (
         "Convert InShot from APKS to APK using MT Manager with Auto Sign OFF, "
-        "Then select the target app, open Function -> Kill Signature, and keep Enhanced Version ON."
+        "then select the target app, open Function -> Kill Signature, and keep Enhanced Version ON."
     )
     words = msg.split()
     lines: list[str] = []
     cur = ""
-    for w in words:
-        cand = w if not cur else f"{cur} {w}"
+    for word in words:
+        cand = word if not cur else f"{cur} {word}"
         if len(cand) <= inner:
             cur = cand
         else:
             lines.append(cur)
-            cur = w
+            cur = word
     if cur:
         lines.append(cur)
 
-    b = esc + "[38;5;45m"
-    t = esc + "[1;38;5;220m"
-    tx = esc + "[38;5;255m"
-    r = esc + "[0m"
-
+    b = "38;5;45"
+    title = _c("✦  INSHOT PROFILE NOTICE  ✦".center(inner), "1;38;5;220")
     out = [
-        b + "╭" + ("─" * (inner + 2)) + "╮" + r,
-        b + "│" + r + " " + t + "✦  INSHOT PROFILE NOTICE  ✦".center(inner) + r + " " + b + "│" + r,
-        b + "├" + ("─" * (inner + 2)) + "┤" + r,
+        _c("╭" + ("─" * (inner + 2)) + "╮", b),
+        _box_row(" " + title + " ", inner + 4, b),
+        _c("├" + ("─" * (inner + 2)) + "┤", b),
     ]
-
     for line in lines:
-        out.append(b + "│" + r + " " + tx + line.center(inner) + r + " " + b + "│" + r)
-
-    out.append(b + "╰" + ("─" * (inner + 2)) + "╯" + r)
-    print(nl.join(out), flush=True)
+        out.append(_box_row(" " + _c(line.center(inner), "38;5;255") + " ", inner + 4, b))
+    out.append(_c("╰" + ("─" * (inner + 2)) + "╯", b))
+    print("\n" + "\n".join(out), flush=True)
 
 
 def _term_width() -> int:
@@ -105,7 +131,7 @@ def _term_width() -> int:
 def _default_output_dir() -> str:
     env_out = os.environ.get("TXA_OUT_DIR", "").strip()
     if env_out:
-        return env_out
+        return str(Path(env_out).expanduser())
 
     mt2_dir = Path("/storage/emulated/0/MT2/apks")
     if mt2_dir.parent.exists():
@@ -159,42 +185,26 @@ def _list_profiles() -> list[dict[str, Any]]:
 
 
 def _get_profile_by_id(profile_id: str) -> dict[str, Any] | None:
-    profile_id = str(profile_id).strip().lower()
-
+    target = str(profile_id).strip().lower()
     if _config is not None:
         fn = getattr(_config, "get_profile_by_id", None)
         if callable(fn):
             try:
-                res = fn(profile_id)
+                res = fn(target)
                 if isinstance(res, dict):
                     return dict(res)
             except Exception:
                 pass
 
     for prof in _list_profiles():
-        if str(prof.get("id", "")).strip().lower() == profile_id:
+        if str(prof.get("id", "")).strip().lower() == target:
             return prof
 
     for prof in FALLBACK_PROFILES:
-        if str(prof.get("id", "")).strip().lower() == profile_id:
+        if str(prof.get("id", "")).strip().lower() == target:
             return dict(prof)
 
     return None
-
-
-def _use_color() -> bool:
-    if os.environ.get("NO_COLOR"):
-        return False
-    try:
-        return sys.stdout.isatty()
-    except Exception:
-        return False
-
-
-def _c(text: str, code: str) -> str:
-    if not _use_color():
-        return text
-    return f"\033[{code}m{text}\033[0m"
 
 
 def _tool_dirs() -> tuple[Path, ...]:
@@ -225,6 +235,7 @@ def _tool_dirs() -> tuple[Path, ...]:
         if key not in seen:
             seen.add(key)
             deduped.append(p)
+
     return tuple(deduped)
 
 
@@ -246,7 +257,6 @@ def _detect_tools() -> dict[str, str]:
     for folder in _tool_dirs():
         if not folder.is_dir():
             continue
-
         try:
             jars = sorted(
                 (p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".jar"),
@@ -258,7 +268,6 @@ def _detect_tools() -> dict[str, str]:
         for jar in jars:
             name = jar.name.lower()
             full_path = str(jar)
-
             if "apkeditor" in name and status["APKEditor"] == "missing":
                 status["APKEditor"] = full_path
             elif "apktool" in name and status["apktool"] == "missing":
@@ -288,61 +297,39 @@ def _badge(label: str, ok: bool, optional: bool = False) -> str:
 
 def _render_header(tools: dict[str, str], default_dir: str) -> None:
     w = _term_width()
-    top = _c("╭" + "─" * (w - 2) + "╮", "96;1")
-    mid = _c("├" + "─" * (w - 2) + "┤", "90")
-    bot = _c("╰" + "─" * (w - 2) + "╯", "96;1")
+    inner = w - 2
 
-    print(top)
+    print(_c("╭" + "─" * inner + "╮", "96;1"))
 
     if w >= 52:
         for line in MINI_BANNER.splitlines():
-            pad = max(0, (w - 2 - len(line)) // 2)
-            print(
-                _c("│", "96;1")
-                + " " * pad
-                + _c(line, "96;1")
-                + " " * max(0, w - 2 - pad - len(line))
-                + _c("│", "96;1")
-            )
+            pad = max(0, (inner - len(line)) // 2)
+            content = (" " * pad) + _c(line, "96;1")
+            print(_box_row(content, w))
     else:
         title = f" {APP_NAME} "
-        pad = max(0, (w - 2 - len(title)) // 2)
-        print(
-            _c("│", "96;1")
-            + " " * pad
-            + _c(title, "97;1")
-            + " " * max(0, w - 2 - pad - len(title))
-            + _c("│", "96;1")
-        )
+        pad = max(0, (inner - len(title)) // 2)
+        print(_box_row((" " * pad) + _c(title, "97;1"), w))
 
-    tag = _truncate_middle(f"{APP_TAGLINE}  •  {APP_VERSION}", w - 4)
-    tpad = max(0, (w - 2 - len(tag)) // 2)
-    print(
-        _c("│", "96;1")
-        + " " * tpad
-        + _c(tag, "97")
-        + " " * max(0, w - 2 - tpad - len(tag))
-        + _c("│", "96;1")
-    )
+    tag = _truncate_middle(f"{APP_TAGLINE}  •  {APP_VERSION}", max(10, inner - 2))
+    tpad = max(0, (inner - len(tag)) // 2)
+    print(_box_row((" " * tpad) + _c(tag, "97"), w))
 
-    print(mid)
-
-    java_ok = tools["java"] != "missing"
-    editor_ok = tools["APKEditor"] != "missing"
-    smali_ok = tools["baksmali"] != "missing" and tools["smali"] != "missing"
-    align_ok = tools["zipalign"] not in ("missing", "optional")
+    print(_c("├" + "─" * inner + "┤", "90"))
 
     status_line = "  " + "   ".join([
-        _badge("Java", java_ok),
-        _badge("APKEditor", editor_ok),
-        _badge("Smali", smali_ok),
-        _badge("zipalign", align_ok, optional=True),
+        _badge("Java", tools["java"] != "missing"),
+        _badge("APKEditor", tools["APKEditor"] != "missing"),
+        _badge("Smali", tools["baksmali"] != "missing" and tools["smali"] != "missing"),
+        _badge("zipalign", tools["zipalign"] not in ("missing", "optional"), optional=True),
     ])
-    print(status_line)
+    print(_box_row(status_line, w))
 
-    dir_disp = _truncate_middle(default_dir, max(16, w - 11))
-    print(f"  {_c('DIR :', '96;1')} {_c(dir_disp, '97')}")
-    print(bot)
+    dir_disp = _truncate_middle(default_dir, max(16, w - 10))
+    dir_line = f"  {_c('DIR :', '96;1')} {_c(dir_disp, '97')}"
+    print(_box_row(dir_line, w))
+
+    print(_c("╰" + "─" * inner + "╯", "96;1"))
 
 
 def _print_progress(pct: int, stage: str, detail: str) -> None:
@@ -361,13 +348,14 @@ def _print_progress(pct: int, stage: str, detail: str) -> None:
 
 
 def _load_runner(profile_id: str):
-    profile_id = str(profile_id).strip().lower()
+    pid = str(profile_id).strip().lower()
     module_map = {
         "remini": "apps.remini",
         "inshot": "apps.inshot",
         "cricz_tv": "apps.cricz_tv",
+        "pixellab": "apps.pixellab",
     }
-    mod_name = module_map.get(profile_id, f"apps.{profile_id}")
+    mod_name = module_map.get(pid, f"apps.{pid}")
     module = importlib.import_module(mod_name)
     runner = getattr(module, "run_mod", None)
     if not callable(runner):
@@ -416,38 +404,32 @@ def _resolve_input_path(raw_input: str, default_dir: str) -> str:
 
 def _print_summary(result: dict[str, Any], out_cfg: dict[str, Any]) -> None:
     w = _term_width()
-    inner = w - 4
+    inner = w - 2
 
-    print("\n" + _c("╭" + "─" * (w - 2) + "╮", "96;1"))
+    print("\n" + _c("╭" + "─" * inner + "╮", "96;1"))
 
     if not result.get("ok"):
-        print(f"  {_c('✗ BUILD FAILED', '91;1')}")
-        print(_c("├" + "─" * (w - 2) + "┤", "90"))
-
+        print(_box_row(f"  {_c('✗ BUILD FAILED', '91;1')}", w))
+        print(_c("├" + "─" * inner + "┤", "90"))
         err_raw = result.get("message") or result.get("error") or "Unknown error"
-        err = _truncate_middle(str(err_raw), max(14, inner - 9))
-        print(f"  {_c('Error :', '91;1')} {_c(err, '97')}")
-        print(_c("╰" + "─" * (w - 2) + "╯", "96;1"))
+        err = _truncate_middle(str(err_raw), max(14, w - 12))
+        print(_box_row(f"  {_c('Error :', '91;1')} {_c(err, '97')}", w))
+        print(_c("╰" + "─" * inner + "╯", "96;1"))
         return
 
     summary = result.get("summary")
-    pkg = (
-        getattr(summary, "package_name", "")
-        if summary is not None
-        else str(result.get("package_name", ""))
-    )
+    pkg = getattr(summary, "package_name", "") if summary is not None else str(result.get("package_name", ""))
     no_sign = (
         getattr(summary, "no_sign", out_cfg.get("no_sign", True))
         if summary is not None
         else out_cfg.get("no_sign", True)
     )
     notes = getattr(summary, "notes", "") if summary is not None else ""
-
     out_apk = str(result.get("output_apk", ""))
     replacements = result.get("replacements", result.get("total_hits", 0))
 
-    print(f"  {_c('✓ BUILD SUCCEEDED', '92;1')}")
-    print(_c("├" + "─" * (w - 2) + "┤", "90"))
+    print(_box_row(f"  {_c('✓ BUILD SUCCEEDED', '92;1')}", w))
+    print(_c("├" + "─" * inner + "┤", "90"))
 
     rows = [
         ("Engine", str(result.get("mode", "N/A")), "96;1"),
@@ -460,17 +442,19 @@ def _print_summary(result: dict[str, Any], out_cfg: dict[str, Any]) -> None:
         rows.append(("Notes", str(notes), "97"))
 
     for label, val, col in rows:
-        disp = _truncate_middle(val, max(12, inner - 10))
-        print(f"  {_c(f'{label:<8}:', '96')} {_c(disp, col)}")
+        disp = _truncate_middle(val, max(12, w - 14))
+        print(_box_row(f"  {_c(f'{label:<8}:', '96')} {_c(disp, col)}", w))
 
-    print(_c("╰" + "─" * (w - 2) + "╯", "96;1"))
+    print(_c("╰" + "─" * inner + "╯", "96;1"))
 
 
 def _print_tools_table(tools: dict[str, str]) -> None:
     w = _term_width()
-    print("\n" + _c("╭" + "─" * (w - 2) + "╮", "96;1"))
-    print(f"  {_c('TOOL DIAGNOSTICS', '93;1')}")
-    print(_c("├" + "─" * (w - 2) + "┤", "90"))
+    inner = w - 2
+
+    print("\n" + _c("╭" + "─" * inner + "╮", "96;1"))
+    print(_box_row(f"  {_c('TOOL DIAGNOSTICS', '93;1')}", w))
+    print(_c("├" + "─" * inner + "┤", "90"))
 
     for name, path in tools.items():
         ok = path not in ("missing", "optional")
@@ -482,9 +466,10 @@ def _print_tools_table(tools: dict[str, str]) -> None:
             tag = _c("MISSING", "91;1")
 
         disp = _truncate_middle(path, max(12, w - 24))
-        print(f"  {_c(f'{name:<10}', '97;1')} {tag:<14} {_c(disp, '97')}")
+        line = f"  {_c(f'{name:<10}', '97;1')} {tag:<14} {_c(disp, '97')}"
+        print(_box_row(line, w))
 
-    print(_c("╰" + "─" * (w - 2) + "╯", "96;1"))
+    print(_c("╰" + "─" * inner + "╯", "96;1"))
 
 
 def _ensure_inshot_profile(profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -506,9 +491,7 @@ def run_dashboard() -> None:
     default_dir = str(out_cfg.get("default_apk_dir", _default_output_dir()))
     Path(default_dir).mkdir(parents=True, exist_ok=True)
 
-    profiles = _ensure_inshot_profile(
-        _list_profiles() or [dict(p) for p in FALLBACK_PROFILES]
-    )
+    profiles = _ensure_inshot_profile(_list_profiles() or [dict(p) for p in FALLBACK_PROFILES])
 
     while True:
         _clear_screen()
@@ -519,17 +502,18 @@ def run_dashboard() -> None:
         for idx, prof in enumerate(profiles, start=1):
             num = _c(f"[{idx}]", "96;1")
             name = _c(f"{str(prof.get('name', 'Unknown')):<11}", "97;1")
-            pkg = _c(
-                _truncate_middle(str(prof.get("package_name", "N/A")), max(14, _term_width() - 22)),
-                "97",
-            )
+            pkg = _c(_truncate_middle(str(prof.get("package_name", "N/A")), max(14, _term_width() - 22)), "97")
             print(f"    {num} {name} {pkg}")
 
         print(f"\n  {_c('ACTIONS', '93;1')}")
         print(f"    {_c('[T]', '96;1')} {_c('Tool diagnostics', '97')}")
         print(f"    {_c('[0]', '91;1')} {_c('Exit', '97')}")
 
-        choice = input(f"\n  {_c('Select ›', '96;1')} ").strip().lower()
+        try:
+            choice = input(f"\n  {_c('Select ›', '96;1')} ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print(_c("\n  Bye — TXA AUTO PATCH closed.", "96;1"))
+            return
 
         if choice == "0":
             print(_c("\n  Bye — TXA AUTO PATCH closed.", "96;1"))
@@ -537,7 +521,10 @@ def run_dashboard() -> None:
 
         if choice == "t":
             _print_tools_table(tools)
-            input(f"\n  {_c('Press Enter to return...', '97')}")
+            try:
+                input(f"\n  {_c('Press Enter to return...', '97')}")
+            except (KeyboardInterrupt, EOFError):
+                return
             continue
 
         if not choice.isdigit() or not (1 <= int(choice) <= len(profiles)):
@@ -552,7 +539,11 @@ def run_dashboard() -> None:
         if profile_id == "inshot":
             _txa_show_inshot_box()
 
-        raw_input = input(f"\n  {_c(profile_name, '96;1')} file/path › ").strip()
+        try:
+            raw_input = input(f"\n  {_c(profile_name, '96;1')} file/path › ").strip()
+        except (KeyboardInterrupt, EOFError):
+            continue
+
         if not raw_input:
             continue
 
@@ -568,7 +559,10 @@ def run_dashboard() -> None:
             result = {"ok": False, "error": str(exc)}
 
         _print_summary(result, out_cfg)
-        input(f"\n  {_c('Press Enter to return...', '97')}")
+        try:
+            input(f"\n  {_c('Press Enter to return...', '97')}")
+        except (KeyboardInterrupt, EOFError):
+            return
 
 
 def main() -> None:
