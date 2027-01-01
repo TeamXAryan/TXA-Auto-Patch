@@ -1,25 +1,97 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import os
-from pathlib import Path
 import shutil
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
-import config as _config
+REPO_ROOT = Path(__file__).resolve().parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+try:
+    import config as _config
+except Exception:
+    _config = None  # type: ignore[assignment]
+
 
 APP_NAME = "TXA AUTO PATCH"
 APP_TAGLINE = "Bundle Merge • Optimize • DEX Patch"
 APP_VERSION = "v1.0"
 
-# Clean 3-line block banner (~46 cols wide) — never wraps on mobile Termux
+
 MINI_BANNER = (
     "╔╦╗═╗ ╦╔═╗  ╔═╗╦ ╦╔╦╗╔═╗  ╔═╗╔═╗╔╦╗╔═╗╦ ╦\n"
     " ║ ╔╩╦╝╠═╣  ╠═╣║ ║ ║ ║ ║  ╠═╝╠═╣ ║ ║  ╠═╣\n"
     " ╩ ╩ ╚═╝ ╩  ╩ ╩╚═╝ ╩ ╚═╝  ╩  ╩ ╩ ╩ ╚═╝╩ ╩"
 )
+
+
+FALLBACK_PROFILES: list[dict[str, Any]] = [
+    {
+        "id": "remini",
+        "name": "Remini",
+        "package_name": "com.bigwinepot.nwdn.international",
+        "output_suffix": "_unsigned_mod.apk",
+    },
+    {
+        "id": "inshot",
+        "name": "InShot",
+        "package_name": "com.camerasideas.instashot",
+        "output_suffix": "_unsigned_mod.apk",
+    },
+    {
+        "id": "cricz_tv",
+        "name": "CricZ TV",
+        "package_name": "com.cricztv.app",
+        "output_suffix": "_unsigned_mod.apk",
+    },
+]
+
+
+def _txa_show_inshot_box() -> None:
+    """Show the InShot patch guide when the InShot profile is selected."""
+    esc = chr(27)
+    nl = chr(10)
+    inner = 68
+
+    msg = (
+        "Provide a merged/converted .apk file for InShot. "
+        ".apks files are not supported in InShot APK-only mode."
+    )
+    words = msg.split()
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        cand = w if not cur else f"{cur} {w}"
+        if len(cand) <= inner:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+
+    b = esc + "[38;5;45m"
+    t = esc + "[1;38;5;220m"
+    tx = esc + "[38;5;255m"
+    r = esc + "[0m"
+
+    out = [
+        b + "╭" + ("─" * (inner + 2)) + "╮" + r,
+        b + "│" + r + " " + t + "✦  INSHOT PROFILE NOTICE  ✦".center(inner) + r + " " + b + "│" + r,
+        b + "├" + ("─" * (inner + 2)) + "┤" + r,
+    ]
+
+    for line in lines:
+        out.append(b + "│" + r + " " + tx + line.center(inner) + r + " " + b + "│" + r)
+
+    out.append(b + "╰" + ("─" * (inner + 2)) + "╯" + r)
+    print(nl.join(out), flush=True)
 
 
 def _term_width() -> int:
@@ -30,45 +102,93 @@ def _term_width() -> int:
     return max(42, min(cols, 76))
 
 
+def _default_output_dir() -> str:
+    env_out = os.environ.get("TXA_OUT_DIR", "").strip()
+    if env_out:
+        return env_out
+
+    mt2_dir = Path("/storage/emulated/0/MT2/apks")
+    if mt2_dir.parent.exists():
+        return str(mt2_dir)
+
+    downloads = Path.home() / "storage" / "downloads"
+    if downloads.exists():
+        return str(downloads / "TXA-Auto-Patch-Output")
+
+    return str(REPO_ROOT / "output")
+
+
 def _output_settings() -> dict[str, Any]:
-    raw = getattr(_config, "OUTPUT_SETTINGS", None)
+    raw = getattr(_config, "OUTPUT_SETTINGS", None) if _config is not None else None
     if isinstance(raw, dict):
-        return raw
+        cfg = dict(raw)
+        cfg.setdefault("no_sign", True)
+        cfg.setdefault("default_apk_dir", _default_output_dir())
+        cfg.setdefault("verify_output_hash", True)
+        return cfg
+
     return {
         "no_sign": True,
-        "default_apk_dir": "/storage/emulated/0/MT2/apks",
+        "default_apk_dir": _default_output_dir(),
         "verify_output_hash": True,
     }
 
 
 def _list_profiles() -> list[dict[str, Any]]:
+    if _config is None:
+        return []
+
     fn = getattr(_config, "list_profiles", None)
     if callable(fn):
-        items = fn()
-        if isinstance(items, (list, tuple)):
-            return [dict(x) for x in items if isinstance(x, dict)]
+        try:
+            items = fn()
+            if isinstance(items, (list, tuple)):
+                parsed = [dict(x) for x in items if isinstance(x, dict)]
+                if parsed:
+                    return parsed
+        except Exception:
+            pass
+
     raw_profiles = getattr(_config, "APP_PROFILES", None)
     if isinstance(raw_profiles, (list, tuple)):
-        return [dict(x) for x in raw_profiles if isinstance(x, dict)]
+        parsed = [dict(x) for x in raw_profiles if isinstance(x, dict)]
+        if parsed:
+            return parsed
+
     return []
 
 
 def _get_profile_by_id(profile_id: str) -> dict[str, Any] | None:
-    fn = getattr(_config, "get_profile_by_id", None)
-    if callable(fn):
-        res = fn(profile_id)
-        if isinstance(res, dict):
-            return res
+    profile_id = str(profile_id).strip().lower()
+
+    if _config is not None:
+        fn = getattr(_config, "get_profile_by_id", None)
+        if callable(fn):
+            try:
+                res = fn(profile_id)
+                if isinstance(res, dict):
+                    return dict(res)
+            except Exception:
+                pass
+
     for prof in _list_profiles():
-        if prof.get("id") == profile_id:
+        if str(prof.get("id", "")).strip().lower() == profile_id:
             return prof
+
+    for prof in FALLBACK_PROFILES:
+        if str(prof.get("id", "")).strip().lower() == profile_id:
+            return dict(prof)
+
     return None
 
 
 def _use_color() -> bool:
     if os.environ.get("NO_COLOR"):
         return False
-    return sys.stdout.isatty()
+    try:
+        return sys.stdout.isatty()
+    except Exception:
+        return False
 
 
 def _c(text: str, code: str) -> str:
@@ -80,35 +200,32 @@ def _c(text: str, code: str) -> str:
 def _tool_dirs() -> tuple[Path, ...]:
     prefix = Path(os.environ.get("PREFIX", "/data/data/com.termux/files/usr"))
     custom = os.environ.get("AUTOPATCH_TOOLS_DIR", "").strip()
-    repo_root = Path(__file__).resolve().parent.parent
-    cwd = Path.cwd()
 
     items: list[Path] = []
     if custom:
         items.append(Path(custom))
-    items.extend(
-        [
-            repo_root / "Tools",
-            repo_root / "tools",
-            cwd / "Tools",
-            cwd / "tools",
-            prefix / "share/auto-patch/tools",
-            prefix / "share/java",
-            prefix / "lib",
-            Path.home() / ".local/share/auto-patch/tools",
-            repo_root,
-            cwd,
-        ]
-    )
 
-    unique: list[Path] = []
+    items.extend([
+        REPO_ROOT / "Tools",
+        REPO_ROOT / "tools",
+        REPO_ROOT,
+        prefix / "share/auto-patch/tools",
+        prefix / "share/java",
+        prefix / "lib",
+        Path.home() / ".local/share/auto-patch/tools",
+        Path.cwd() / "Tools",
+        Path.cwd() / "tools",
+        Path.cwd(),
+    ])
+
+    deduped: list[Path] = []
     seen: set[str] = set()
     for p in items:
         key = str(p.resolve()) if p.exists() else str(p)
         if key not in seen:
             seen.add(key)
-            unique.append(p)
-    return tuple(unique)
+            deduped.append(p)
+    return tuple(deduped)
 
 
 def _clear_screen() -> None:
@@ -129,24 +246,26 @@ def _detect_tools() -> dict[str, str]:
     for folder in _tool_dirs():
         if not folder.is_dir():
             continue
-        jars = sorted(
-            (p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".jar"),
-            key=lambda p: p.name.lower(),
-        )
+
+        try:
+            jars = sorted(
+                (p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".jar"),
+                key=lambda p: p.name.lower(),
+            )
+        except OSError:
+            continue
+
         for jar in jars:
             name = jar.name.lower()
             full_path = str(jar)
+
             if "apkeditor" in name and status["APKEditor"] == "missing":
                 status["APKEditor"] = full_path
             elif "apktool" in name and status["apktool"] == "missing":
                 status["apktool"] = full_path
             elif "baksmali" in name and status["baksmali"] == "missing":
                 status["baksmali"] = full_path
-            elif (
-                name.startswith("smali")
-                and "bak" not in name
-                and status["smali"] == "missing"
-            ):
+            elif name.startswith("smali") and "bak" not in name and status["smali"] == "missing":
                 status["smali"] = full_path
 
     return status
@@ -174,6 +293,7 @@ def _render_header(tools: dict[str, str], default_dir: str) -> None:
     bot = _c("╰" + "─" * (w - 2) + "╯", "96;1")
 
     print(top)
+
     if w >= 52:
         for line in MINI_BANNER.splitlines():
             pad = max(0, (w - 2 - len(line)) // 2)
@@ -204,6 +324,7 @@ def _render_header(tools: dict[str, str], default_dir: str) -> None:
         + " " * max(0, w - 2 - tpad - len(tag))
         + _c("│", "96;1")
     )
+
     print(mid)
 
     java_ok = tools["java"] != "missing"
@@ -211,14 +332,12 @@ def _render_header(tools: dict[str, str], default_dir: str) -> None:
     smali_ok = tools["baksmali"] != "missing" and tools["smali"] != "missing"
     align_ok = tools["zipalign"] not in ("missing", "optional")
 
-    status_line = "  " + "   ".join(
-        [
-            _badge("Java", java_ok),
-            _badge("APKEditor", editor_ok),
-            _badge("Smali", smali_ok),
-            _badge("zipalign", align_ok, optional=True),
-        ]
-    )
+    status_line = "  " + "   ".join([
+        _badge("Java", java_ok),
+        _badge("APKEditor", editor_ok),
+        _badge("Smali", smali_ok),
+        _badge("zipalign", align_ok, optional=True),
+    ])
     print(status_line)
 
     dir_disp = _truncate_middle(default_dir, max(16, w - 11))
@@ -229,77 +348,121 @@ def _render_header(tools: dict[str, str], default_dir: str) -> None:
 def _print_progress(pct: int, stage: str, detail: str) -> None:
     w = _term_width()
     clamped = max(0, min(100, int(pct)))
+
     bar_len = 14 if w < 58 else 22
     filled = int((clamped / 100) * bar_len)
     bar = _c("━" * filled, "96;1") + _c("┄" * (bar_len - filled), "90")
+
     ts = _c(time.strftime("%H:%M:%S"), "94")
     pct_str = _c(f"{clamped:3d}%", "93;1")
     msg = _truncate_middle(f"{stage}: {detail}", max(14, w - bar_len - 21))
+
     print(f"  {ts} [{bar}] {pct_str} {_c(msg, '97')}", flush=True)
 
 
 def _load_runner(profile_id: str):
+    profile_id = str(profile_id).strip().lower()
     module_map = {
         "remini": "apps.remini",
+        "inshot": "apps.inshot",
         "cricz_tv": "apps.cricz_tv",
     }
     mod_name = module_map.get(profile_id, f"apps.{profile_id}")
     module = importlib.import_module(mod_name)
     runner = getattr(module, "run_mod", None)
     if not callable(runner):
-        raise AttributeError(f"`{mod_name}.run_mod` পাওয়া যায়নি।")
+        raise AttributeError(f"`{mod_name}.run_mod` not found.")
     return runner
+
+
+def _call_runner(runner, resolved_path: str, out_dir: str) -> dict[str, Any]:
+    sig = inspect.signature(runner)
+    params = sig.parameters
+    kwargs: dict[str, Any] = {}
+
+    if "out_dir" in params:
+        kwargs["out_dir"] = out_dir
+    if "progress_callback" in params:
+        kwargs["progress_callback"] = _print_progress
+    elif "progress_cb" in params:
+        kwargs["progress_cb"] = _print_progress
+
+    result = runner(resolved_path, **kwargs)
+    if isinstance(result, dict):
+        if "ok" not in result and "output_apk" in result:
+            result["ok"] = True
+            result.setdefault("replacements", result.get("total_hits", 0))
+        return result
+
+    return {"ok": False, "error": "Runner returned an invalid result."}
 
 
 def _resolve_input_path(raw_input: str, default_dir: str) -> str:
     cleaned = raw_input.strip().strip("'\"")
-    candidate = Path(cleaned)
+    if not cleaned:
+        return ""
+
+    candidate = Path(cleaned).expanduser()
     if candidate.is_absolute() or candidate.exists():
         return str(candidate)
-    fallback = Path(default_dir) / cleaned
-    return str(fallback) if fallback.exists() else str(candidate)
+
+    for base in (Path(default_dir), REPO_ROOT):
+        fallback = base / cleaned
+        if fallback.exists():
+            return str(fallback)
+
+    return str(candidate)
 
 
 def _print_summary(result: dict[str, Any], out_cfg: dict[str, Any]) -> None:
     w = _term_width()
     inner = w - 4
+
     print("\n" + _c("╭" + "─" * (w - 2) + "╮", "96;1"))
 
     if not result.get("ok"):
         print(f"  {_c('✗ BUILD FAILED', '91;1')}")
         print(_c("├" + "─" * (w - 2) + "┤", "90"))
-        err = _truncate_middle(
-            str(result.get("error", "Unknown error")), max(14, inner - 9)
-        )
+
+        err_raw = result.get("message") or result.get("error") or "Unknown error"
+        err = _truncate_middle(str(err_raw), max(14, inner - 9))
         print(f"  {_c('Error :', '91;1')} {_c(err, '97')}")
         print(_c("╰" + "─" * (w - 2) + "╯", "96;1"))
         return
 
     summary = result.get("summary")
-    pkg = getattr(summary, "package_name", "") if summary is not None else ""
+    pkg = (
+        getattr(summary, "package_name", "")
+        if summary is not None
+        else str(result.get("package_name", ""))
+    )
     no_sign = (
         getattr(summary, "no_sign", out_cfg.get("no_sign", True))
         if summary is not None
         else out_cfg.get("no_sign", True)
     )
     notes = getattr(summary, "notes", "") if summary is not None else ""
+
     out_apk = str(result.get("output_apk", ""))
+    replacements = result.get("replacements", result.get("total_hits", 0))
 
     print(f"  {_c('✓ BUILD SUCCEEDED', '92;1')}")
     print(_c("├" + "─" * (w - 2) + "┤", "90"))
+
     rows = [
         ("Engine", str(result.get("mode", "N/A")), "96;1"),
-        ("Patches", f"{result.get('replacements', 0)} replacement(s)", "97"),
-        ("Package", pkg, "97"),
+        ("Patches", f"{replacements} replacement(s)", "97"),
+        ("Package", str(pkg), "97"),
         ("Signed", "No (unsigned)" if no_sign else "Yes", "93;1"),
         ("Output", out_apk, "92"),
     ]
     if notes:
-        rows.append(("Notes", notes, "97"))
+        rows.append(("Notes", str(notes), "97"))
 
     for label, val, col in rows:
         disp = _truncate_middle(val, max(12, inner - 10))
         print(f"  {_c(f'{label:<8}:', '96')} {_c(disp, col)}")
+
     print(_c("╰" + "─" * (w - 2) + "╯", "96;1"))
 
 
@@ -308,36 +471,45 @@ def _print_tools_table(tools: dict[str, str]) -> None:
     print("\n" + _c("╭" + "─" * (w - 2) + "╮", "96;1"))
     print(f"  {_c('TOOL DIAGNOSTICS', '93;1')}")
     print(_c("├" + "─" * (w - 2) + "┤", "90"))
+
     for name, path in tools.items():
         ok = path not in ("missing", "optional")
-        tag = (
-            _c("READY", "92;1")
-            if ok
-            else _c(path.upper(), "93;1" if path == "optional" else "91;1")
-        )
+        if ok:
+            tag = _c("READY", "92;1")
+        elif path == "optional":
+            tag = _c("OPTIONAL", "93;1")
+        else:
+            tag = _c("MISSING", "91;1")
+
         disp = _truncate_middle(path, max(12, w - 24))
         print(f"  {_c(f'{name:<10}', '97;1')} {tag:<14} {_c(disp, '97')}")
+
     print(_c("╰" + "─" * (w - 2) + "╯", "96;1"))
+
+
+def _ensure_inshot_profile(profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    ids = {str(p.get("id", "")).strip().lower() for p in profiles}
+    if "inshot" in ids:
+        return profiles
+
+    inshot_prof = _get_profile_by_id("inshot") or {
+        "id": "inshot",
+        "name": "InShot",
+        "package_name": "com.camerasideas.instashot",
+        "output_suffix": "_unsigned_mod.apk",
+    }
+    return [*profiles, inshot_prof]
 
 
 def run_dashboard() -> None:
     out_cfg = _output_settings()
-    default_dir = str(out_cfg.get("default_apk_dir", "/storage/emulated/0/MT2/apks"))
+    default_dir = str(out_cfg.get("default_apk_dir", _default_output_dir()))
+    Path(default_dir).mkdir(parents=True, exist_ok=True)
 
-    profiles = _list_profiles()
-    if not profiles:
-        fallback_remini = _get_profile_by_id("remini")
-        profiles = [
-            fallback_remini
-            or {
-                "id": "remini",
-                "name": "Remini",
-                "package_name": "com.bigwinepot.nwdn.international",
-                "output_suffix": "_unsigned_mod.apk",
-            }
-        ]
+    profiles = _ensure_inshot_profile(
+        _list_profiles() or [dict(p) for p in FALLBACK_PROFILES]
+    )
 
-    w = _term_width()
     while True:
         _clear_screen()
         tools = _detect_tools()
@@ -346,8 +518,11 @@ def run_dashboard() -> None:
         print(f"\n  {_c('TARGETS', '93;1')}")
         for idx, prof in enumerate(profiles, start=1):
             num = _c(f"[{idx}]", "96;1")
-            name = _c(f"{prof['name']:<11}", "97;1")
-            pkg = _c(_truncate_middle(prof["package_name"], max(14, w - 22)), "97")
+            name = _c(f"{str(prof.get('name', 'Unknown')):<11}", "97;1")
+            pkg = _c(
+                _truncate_middle(str(prof.get("package_name", "N/A")), max(14, _term_width() - 22)),
+                "97",
+            )
             print(f"    {num} {name} {pkg}")
 
         print(f"\n  {_c('ACTIONS', '93;1')}")
@@ -355,6 +530,7 @@ def run_dashboard() -> None:
         print(f"    {_c('[0]', '91;1')} {_c('Exit', '97')}")
 
         choice = input(f"\n  {_c('Select ›', '96;1')} ").strip().lower()
+
         if choice == "0":
             print(_c("\n  Bye — TXA AUTO PATCH closed.", "96;1"))
             return
@@ -370,15 +546,24 @@ def run_dashboard() -> None:
             continue
 
         profile = profiles[int(choice) - 1]
-        raw_input = input(f"\n  {_c(profile['name'], '96;1')} file/path › ").strip()
+        profile_id = str(profile.get("id", "")).strip().lower()
+        profile_name = str(profile.get("name", "Unknown"))
+
+        if profile_id == "inshot":
+            _txa_show_inshot_box()
+
+        raw_input = input(f"\n  {_c(profile_name, '96;1')} file/path › ").strip()
         if not raw_input:
             continue
 
         resolved_path = _resolve_input_path(raw_input, default_dir)
+        if not resolved_path:
+            continue
+
         print("")
         try:
-            runner = _load_runner(profile["id"])
-            result = runner(resolved_path, progress_callback=_print_progress)
+            runner = _load_runner(profile_id)
+            result = _call_runner(runner, resolved_path, default_dir)
         except Exception as exc:
             result = {"ok": False, "error": str(exc)}
 
