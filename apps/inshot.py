@@ -18,6 +18,7 @@ def _resolve_repo_root() -> Path:
     if env_root:
         return Path(env_root).expanduser()
     here = Path(__file__).resolve()
+    # Expected layout: <repo_root>/apps/inshot.py
     if here.parent.name.lower() == "apps":
         return here.parent.parent
     return Path.cwd()
@@ -567,7 +568,6 @@ def _process_single_dex(
         return name, out_dex, hits, st, None
 
     _txa_dump_smali_err(name, "smali", asm)
-    # Retry once with higher heap before marking as skipped
     retry_cmd = _java_cmd(smali_jar, ["a", str(sd), "-o", str(out_dex)], heap=["-Xms256m", "-Xmx1536m"])
     try:
         retry_proc = subprocess.run(retry_cmd, capture_output=True, text=True, timeout=_DEX_TIMEOUT_SEC)
