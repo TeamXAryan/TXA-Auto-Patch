@@ -18,7 +18,6 @@ def _resolve_repo_root() -> Path:
     if env_root:
         return Path(env_root).expanduser()
     here = Path(__file__).resolve()
-    # Expected layout: <repo_root>/apps/inshot.py
     if here.parent.name.lower() == "apps":
         return here.parent.parent
     return Path.cwd()
@@ -28,12 +27,7 @@ def _resolve_tools_dir(repo_root: Path) -> Path:
     env_tools = os.environ.get("TXA_TOOLS_DIR", "").strip()
     if env_tools:
         return Path(env_tools).expanduser()
-    for candidate in (
-        repo_root / "Tools",
-        repo_root / "tools",
-        Path.cwd() / "Tools",
-        Path.cwd() / "tools",
-    ):
+    for candidate in (repo_root / "Tools", repo_root / "tools", Path.cwd() / "Tools"):
         if candidate.is_dir():
             return candidate
     return repo_root / "Tools"
@@ -46,16 +40,14 @@ def _resolve_default_out_dir(repo_root: Path) -> Path:
     mt2_dir = Path("/storage/emulated/0/MT2/apks")
     if mt2_dir.parent.exists():
         return mt2_dir
-    downloads = Path.home() / "storage" / "downloads"
-    if downloads.exists():
-        return downloads / "TXA-Auto-Patch-Output"
     return repo_root / "output"
 
 
-def _resolve_tmp_base() -> Path:
-    base = Path(tempfile.gettempdir()) / "txa_auto_patch"
-    base.mkdir(parents=True, exist_ok=True)
-    return base
+def _resolve_log_path() -> Path:
+    env_log = os.environ.get("TXA_SMALI_LOG", "").strip()
+    if env_log:
+        return Path(env_log).expanduser()
+    return Path(tempfile.gettempdir()) / "txa_auto_patch" / "txa_inshot_smali.log"
 
 
 REPO_ROOT = _resolve_repo_root()
@@ -67,37 +59,39 @@ INSHOT_APK_ONLY_MESSAGE = "Apks not supported. Please enter an .apk file path."
 
 _JAVA_HEAP = os.environ.get("TXA_JAVA_HEAP", "-Xms128m -Xmx1024m").split()
 _DEX_TIMEOUT_SEC = float(os.environ.get("TXA_DEX_TIMEOUT_SEC", "600"))
-_CPU_COUNT = os.cpu_count() or 2
-_WORKERS = max(1, min(int(os.environ.get("TXA_DEX_WORKERS", str(min(4, _CPU_COUNT)))), 4))
+_WORKERS = max(1, min(int(os.environ.get("TXA_DEX_WORKERS", "2")), 4))
 _COMMENT_ARTIFACT_RE = re.compile(r"/\*[^*\n]*\*/")
 
-_SPINNER = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
-_PULSE = ("✦", "❖", "◈", "◆")
+_BRAILLE = ("⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷")
 _TICK = 0
 _START = 0.0
 
 _RE_DEX_NAME = re.compile(r"^classes\d*\.dex$")
-_RE_REG_NUM = re.compile(r"^[vp](\d+)$")
+_RE_REG_NUM = re.compile(r"^([vp])(\d+)$")
 _RE_IS_VIP_IPUT = re.compile(
-    r"(?m)^([ \t]*)(iput-boolean\s+([vp]\d+),\s*([vp]\d+),\s*L[\w/$]+;->\w+:Z)"
+    r"(?m)^([ \t]*)(iput-boolean\s+([pv]\d+),\s*[pv]\d+,\s*L[\w/$]+;->\w+:Z[\s\S]*?\",\s*isVip=)"
+)
+_RE_IS_VIP_FALLBACK = re.compile(
+    r"(?m)^([ \t]*)(iput-boolean\s+([pv]\d+),\s*[pv]\d+,\s*L[\w/$]+;->\w+:Z)(?=(?:[^\r\n]*\r?\n){0,8}[^\r\n]*isVip=)"
 )
 _RE_VIP_TYPE_IPUT = re.compile(
-    r"(?m)^([ \t]*)(iput\s+([vp]\d+),\s*([vp]\d+),\s*L[\w/$]+;->vipType:I)"
+    r"(?m)^([ \t]*)(iput\s+([pv]\d+),\s*([pv]\d+),[^\r\n]*->vipType:I)"
 )
 _RE_INTEGRITY_BIND = re.compile(
-    r"com(?:/|\\/)google(?:/|\\/)android(?:/|\\/)play(?:/|\\/)core(?:/|\\/)?"
-    r"(?:expressintegrityservice|integrityservice)(?:\.|\\?\.)BIND_(?:EXPRESS_)?INTEGRITY_SERVICE"
+    r"com(?:\\?/|\.|/)google(?:\\?/|\.|/)android(?:\\?/|\.|/)play(?:\\?/|\.|/)core(?:\\?/|\.|/)"
+    r"\(?(?:expressintegrityservice(?:\\?\.|\.)BIND_EXPRESS_INTEGRITY_SERVICE"
+    r"|integrityservice(?:\\?\.|\.)BIND_INTEGRITY_SERVICE)\)?"
 )
 _RE_VENDING_CONST = re.compile(
-    r'(const-string(?:/jumbo)?\s+[vp]\d+,\s*)"com\.android\.vending"',
+    r'(const-string(?:/jumbo)?\s+[pv]\d+,\s*)"com\.android\.vending"',
     re.IGNORECASE,
 )
 _RE_METHOD_U = re.compile(
-    r"(?m)^(\.method\s+[^\r\n]*\bu\([^\r\n]*\)Z[\s\S]*?^\.end method)"
+    r"(?m)^(\.method\s+[^\r\n]*\bu\(Ljava/lang/String;\)Z[\s\S]*?^\.end method)"
 )
 _RE_GET_BOOL_MOVE = re.compile(
     r"(invoke-interface\s+\{[^}]+\},\s*Landroid/content/SharedPreferences;->getBoolean\([^\r\n]*\)Z"
-    r"(?:\s*\r?\n\s*\.line\s+\d+|\s*\r?\n)*\s*move-result\s+)([vp]\d+)"
+    r"(?:\s*\r?\n\s*\.line\s+\d+|\s*\r?\n)*\s*move-result(?:-object)?\s+)([pv]\d+)"
 )
 _RE_IAP_B = re.compile(
     r"(?m)^(\.method\s+[^\r\n]*\bb\(Landroid/content/Context;\)Ljava/lang/String;[\s\S]*?^\.end method)"
@@ -105,14 +99,6 @@ _RE_IAP_B = re.compile(
 _RE_IAP_E = re.compile(
     r"(?m)^(\.method\s+[^\r\n]*\be\(Landroid/content/Context;\)Z[\s\S]*?^\.end method)"
 )
-
-_STAGE_COLORS = {
-    "PREP": "\x1b[38;5;39m",
-    "DEX": "\x1b[38;5;45m",
-    "PACK": "\x1b[38;5;213m",
-    "ALIGN": "\x1b[38;5;220m",
-    "DONE": "\x1b[38;5;84m",
-}
 
 
 def _tty_color() -> bool:
@@ -130,7 +116,7 @@ def _fmt_time(sec: float) -> str:
     return f"{m:02d}:{s:02d}"
 
 
-def _gradient_bar(pct: int, cols: int = 30, color: bool = True) -> str:
+def _smooth_bar(pct: int, cols: int = 28, color: bool = True) -> str:
     p = max(0, min(100, pct))
     exact = (p / 100.0) * cols
     full = int(exact)
@@ -142,40 +128,28 @@ def _gradient_bar(pct: int, cols: int = 30, color: bool = True) -> str:
         pad = max(0, cols - full - (1 if head else 0))
         return ("█" * full) + head + ("·" * pad)
 
-    palette = (
-        "\x1b[38;5;33m",
-        "\x1b[38;5;39m",
-        "\x1b[38;5;45m",
-        "\x1b[38;5;50m",
-        "\x1b[38;5;49m",
-        "\x1b[38;5;84m",
-        "\x1b[38;5;155m",
-        "\x1b[38;5;220m",
-    )
+    stops = ("\x1b[38;5;33m", "\x1b[38;5;39m", "\x1b[38;5;45m", "\x1b[38;5;49m", "\x1b[38;5;84m")
     rst = "\x1b[0m"
-    out: list[str] = []
+    out = []
     for i in range(full):
-        c = palette[min(len(palette) - 1, (i * len(palette)) // max(1, cols))]
+        c = stops[min(len(stops) - 1, (i * len(stops)) // max(1, cols))]
         out.append(f"{c}━{rst}")
     if head:
-        c = palette[min(len(palette) - 1, (full * len(palette)) // max(1, cols))]
+        c = stops[min(len(stops) - 1, (full * len(stops)) // max(1, cols))]
         out.append(f"{c}{head}{rst}")
     rem = cols - full - (1 if head else 0)
     if rem > 0:
-        out.append(f"\x1b[38;5;238m{'╌' * rem}{rst}")
+        out.append(f"\x1b[38;5;237m{'─' * rem}{rst}")
     return "".join(out)
 
 
 def _anim(cb, pct: int, tag: str, done: bool = False) -> None:
     global _TICK
     color = _tty_color()
-    spin = _PULSE[_TICK % len(_PULSE)] if done else _SPINNER[_TICK % len(_SPINNER)]
+    glyph = "●" if done else _BRAILLE[_TICK % len(_BRAILLE)]
     _TICK += 1
     elapsed = _fmt_time(time.monotonic() - _START)
-    bar = _gradient_bar(pct, cols=30, color=color)
-
-    stage_key = tag.split()[0].upper() if tag else "PREP"
-    stage_col = _STAGE_COLORS.get(stage_key, "\x1b[38;5;45m")
+    bar = _smooth_bar(pct, cols=28, color=color)
 
     if callable(cb):
         try:
@@ -183,7 +157,7 @@ def _anim(cb, pct: int, tag: str, done: bool = False) -> None:
             return
         except TypeError:
             try:
-                cb(f"{spin} {pct:3d}% {elapsed} {tag}")
+                cb(f"{glyph} {pct:3d}% {elapsed} {tag}")
                 return
             except Exception:
                 pass
@@ -191,16 +165,13 @@ def _anim(cb, pct: int, tag: str, done: bool = False) -> None:
             pass
 
     if color:
-        rst = "\x1b[0m"
         line = (
-            f"\r\x1b[2K  {stage_col}{spin}{rst} {bar} "
-            f"\x1b[1;97m{pct:3d}%{rst} "
-            f"\x1b[38;5;245m⏱ {elapsed}{rst} "
-            f"{stage_col}▸ {tag}{rst}"
+            f"\r\x1b[2K  \x1b[38;5;45m{glyph}\x1b[0m {bar} "
+            f"\x1b[97;1m{pct:3d}%\x1b[0m \x1b[38;5;244m{elapsed}\x1b[0m \x1b[38;5;84m{tag}\x1b[0m"
         )
         print(line, end="\n" if done else "", flush=True)
     else:
-        print(f"  {spin} {pct:3d}% {elapsed} {tag}", flush=True)
+        print(f"  {glyph} {pct:3d}% {elapsed} {tag}", flush=True)
 
 
 def format_apks_rejected_box(apks_path: Path | None = None, width: int = 56) -> str:
@@ -222,23 +193,16 @@ def print_apks_rejected_box(apks_path: Path | None = None, stream=None) -> str:
     return box
 
 
-def _find_java_bin() -> str:
+def _java_cmd(jar_path: Path, args: list[str], heap: list[str] | None = None) -> list[str]:
     env_java = os.environ.get("JAVA_HOME", "").strip()
     if env_java:
         cand = Path(env_java) / "bin" / "java"
         if cand.is_file():
-            return str(cand)
-    which_java = shutil.which("java")
-    if which_java:
-        return which_java
-    termux_java = Path(os.environ.get("PREFIX", "/data/data/com.termux/files/usr")) / "bin" / "java"
-    if termux_java.is_file():
-        return str(termux_java)
-    raise FileNotFoundError("Java runtime not found. Install OpenJDK / Termux openjdk-17.")
-
-
-def _java_cmd(jar_path: Path, args: list[str], heap: list[str] | None = None) -> list[str]:
-    java_bin = _find_java_bin()
+            java_bin = str(cand)
+        else:
+            java_bin = shutil.which("java") or "java"
+    else:
+        java_bin = shutil.which("java") or "java"
     opts = heap if heap is not None else _JAVA_HEAP
     return [java_bin, "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", *opts, "-jar", str(jar_path), *args]
 
@@ -247,36 +211,18 @@ def _find_jar(keywords: tuple[str, ...]) -> Path:
     prefix = Path(os.environ.get("PREFIX", "/data/data/com.termux/files/usr"))
     search_dirs = [
         TOOLS_DIR,
-        REPO_ROOT / "tools",
         REPO_ROOT,
-        prefix / "share/auto-patch/tools",
         prefix / "share/android-sdk/cmdline-tools/latest/lib",
         prefix / "share/java",
-        Path.home() / ".local/share/auto-patch/tools",
     ]
-    kw_low = [k.lower() for k in keywords]
-
     for base in search_dirs:
-        if not base.is_dir():
-            continue
-        try:
-            for jar in sorted(base.iterdir(), key=lambda p: p.name.lower()):
-                if jar.is_file() and jar.suffix.lower() == ".jar":
-                    name = jar.name.lower()
-                    if all(k in name for k in kw_low):
-                        return jar
-        except OSError:
-            continue
-
-    for base in search_dirs[:3]:
-        if not base.is_dir():
+        if not base.exists():
             continue
         for jar in base.rglob("*.jar"):
             name = jar.name.lower()
-            if all(k in name for k in kw_low):
+            if all(k.lower() in name for k in keywords):
                 return jar
-
-    raise FileNotFoundError(f"Jar not found for keywords: {keywords} in {TOOLS_DIR}")
+    raise FileNotFoundError(f"Jar not found for keywords: {keywords}")
 
 
 def _disassemble_dex(baksmali_jar: Path, dex_path: Path, out_dir: Path) -> subprocess.CompletedProcess[str] | None:
@@ -295,16 +241,25 @@ def _sanitize_smali_line(line: str) -> str:
     return _COMMENT_ARTIFACT_RE.sub("", line).replace("/* TXA_VIP */", "").replace("/* VIP */", "")
 
 
-def _safe_const_line(indent: str, reg: str, val: str) -> str | None:
+def _const_for_reg(indent: str, reg: str, value: str) -> str | None:
     m = _RE_REG_NUM.match(reg.strip())
     if not m:
         return None
-    num = int(m.group(1))
-    if reg.startswith("v") and num <= 15:
-        return f"{indent}const/4 {reg}, {val}\n"
+    kind, num_s = m.group(1), m.group(2)
+    num = int(num_s)
+    if kind == "v" and num <= 15:
+        return f"{indent}const/4 {reg}, {value}"
     if num <= 255:
-        return f"{indent}const/16 {reg}, {val}\n"
+        return f"{indent}const/16 {reg}, {value}"
     return None
+
+
+def _const_zero_for_reg(indent: str, reg: str) -> str | None:
+    return _const_for_reg(indent, reg, "0x0")
+
+
+def _const_one_for_reg(indent: str, reg: str) -> str | None:
+    return _const_for_reg(indent, reg, "0x1")
 
 
 def _patch_method_u(text: str, stats: dict[str, int]) -> str:
@@ -315,12 +270,12 @@ def _patch_method_u(text: str, stats: dict[str, int]) -> str:
         def _repl_call(cm: re.Match[str]) -> str:
             nonlocal changed
             reg = cm.group(2)
-            stmt = _safe_const_line("", reg, "0x1")
+            stmt = _const_one_for_reg("", reg)
             if not stmt:
                 return cm.group(0)
             changed = True
-            prefix = cm.group(1).rsplit("move-result ", 1)[0]
-            return f"{prefix}{stmt.rstrip()}"
+            prefix = cm.group(1).rsplit("move-result", 1)[0]
+            return f"{prefix}{stmt}"
 
         new_body = _RE_GET_BOOL_MOVE.sub(_repl_call, body)
         if changed:
@@ -347,27 +302,20 @@ def _patch_iap_bind_class(text: str, stats: dict[str, int]) -> str:
     def _repl_e(m: re.Match[str]) -> str:
         body = m.group(1)
         lines = body.splitlines(keepends=True)
-        changed = False
-        for i, line in enumerate(lines):
-            m_ret = re.match(r"^([ \t]*)return\s+([vp]\d+)\s*(\r?\n?)$", line)
-            if not m_ret:
+        changed = 0
+        for idx, ln in enumerate(lines):
+            m_const = re.match(r"^([ \t]*)const(?:/4|/16)?\s+([pv]\d+),\s*(?:0x0|0)\b([^\r\n]*?)(\r?\n?)$", ln)
+            if not m_const:
                 continue
-            indent, reg, nl = m_ret.groups()
-            for j in range(i - 1, max(0, i - 6), -1):
-                if re.match(r"^[ \t]*const(?:/4|/16)?\s+" + re.escape(reg) + r",\s*(?:0x0|0)\b", lines[j]):
-                    stmt = _safe_const_line(indent, reg, "0x1")
-                    if stmt:
-                        lines[j] = stmt if not nl else stmt.rstrip("\n") + nl
-                        changed = True
-                    break
-            if not changed:
-                stmt = _safe_const_line(indent, reg, "0x1")
+            indent, reg, _rest, nl = m_const.groups()
+            window = "".join(lines[idx:min(len(lines), idx + 5)])
+            if re.search(rf"\breturn\s+{re.escape(reg)}\b", window):
+                stmt = _const_one_for_reg(indent, reg)
                 if stmt:
-                    lines.insert(i, stmt if not nl else stmt.rstrip("\n") + nl)
-                    changed = True
-            break
+                    lines[idx] = f"{stmt}{nl}"
+                    changed += 1
         if changed:
-            stats["e"] = stats.get("e", 0) + 1
+            stats["e"] = stats.get("e", 0) + changed
             return "".join(lines)
         return body
 
@@ -385,7 +333,7 @@ def _patch_smali_file(smali_file: Path, stats: dict[str, int]) -> int:
     orig = text
     hits = 0
 
-    if "SubscribeProOfHw" in text or "u(Ljava/lang/String;)Z" in text:
+    if "SubscribeProOfHw" in text or "UnlockPreferences" in text:
         before = text
         text = _patch_method_u(text, stats)
         if text != before:
@@ -403,31 +351,33 @@ def _patch_smali_file(smali_file: Path, stats: dict[str, int]) -> int:
             stats["vending"] = stats.get("vending", 0) + n
             hits += n
 
-    if "isVip" in text:
-        def _vip_sub(m: re.Match[str]) -> str:
-            nonlocal hits
-            indent, full, reg = m.group(1), m.group(2), m.group(3)
-            stmt = _safe_const_line(indent, reg, "0x1")
-            if not stmt:
-                return full
-            stats["vip"] = stats.get("vip", 0) + 1
-            hits += 1
-            return f"{stmt}{indent}{full}"
+    if "isVip=" in text:
+        def _vip_repl(m: re.Match[str]) -> str:
+            indent, matched, reg = m.group(1), m.group(2), m.group(3)
+            const_ln = _const_zero_for_reg(indent, reg)
+            if not const_ln:
+                return matched
+            return f"{const_ln}\n\n{indent}{matched}"
 
-        text = _RE_IS_VIP_IPUT.sub(_vip_sub, text)
+        text, n = _RE_IS_VIP_IPUT.subn(_vip_repl, text)
+        if n == 0:
+            text, n = _RE_IS_VIP_FALLBACK.subn(_vip_repl, text)
+        if n:
+            stats["vip"] = stats.get("vip", 0) + n
+            hits += n
 
     if "vipType:I" in text:
-        def _viptype_sub(m: re.Match[str]) -> str:
-            nonlocal hits
-            indent, full, reg = m.group(1), m.group(2), m.group(3)
-            stmt = _safe_const_line(indent, reg, "0x1")
-            if not stmt:
-                return full
-            stats["viptype"] = stats.get("viptype", 0) + 1
-            hits += 1
-            return f"{stmt}{indent}{full}"
+        def _viptype_repl(m: re.Match[str]) -> str:
+            indent, matched, reg = m.group(1), m.group(2), m.group(3)
+            const_ln = _const_zero_for_reg(indent, reg)
+            if not const_ln:
+                return matched
+            return f"{const_ln}\n\n{indent}{matched}"
 
-        text = _RE_VIP_TYPE_IPUT.sub(_viptype_sub, text)
+        text, n = _RE_VIP_TYPE_IPUT.subn(_viptype_repl, text)
+        if n:
+            stats["viptype"] = stats.get("viptype", 0) + n
+            hits += n
 
     if "INTEGRITY_SERVICE" in text:
         text, n = _RE_INTEGRITY_BIND.subn("", text)
@@ -444,28 +394,8 @@ def _patch_smali_file(smali_file: Path, stats: dict[str, int]) -> int:
 def _patch_smali_tree_complete(smali_dir: Path) -> tuple[int, dict[str, int]]:
     stats = {"u": 0, "b": 0, "e": 0, "vip": 0, "viptype": 0, "vending": 0, "pi": 0, "files": 0}
     total_hits = 0
-    for root, _, files in os.walk(smali_dir):
-        for fn in files:
-            if not fn.endswith(".smali"):
-                continue
-            fp = Path(root) / fn
-            try:
-                head = fp.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            if any(
-                k in head
-                for k in (
-                    "SubscribeProOfHw",
-                    "IAPBindPreferences",
-                    "com/shantanu/iap/bind/",
-                    "com.android.vending",
-                    "isVip",
-                    "vipType:I",
-                    "INTEGRITY_SERVICE",
-                )
-            ):
-                total_hits += _patch_smali_file(fp, stats)
+    for smali_file in smali_dir.rglob("*.smali"):
+        total_hits += _patch_smali_file(smali_file, stats)
     return total_hits, stats
 
 
@@ -514,7 +444,8 @@ def _optimize_apk(src_apk: Path, dst_apk: Path, tmp_dir: Path) -> tuple[bool, st
 
 def _txa_dump_smali_err(name: str, stage: str, proc) -> None:
     try:
-        lp = _resolve_tmp_base() / "txa_inshot_smali.log"
+        lp = _resolve_log_path()
+        lp.parent.mkdir(parents=True, exist_ok=True)
         rc = getattr(proc, "returncode", None)
         out = getattr(proc, "stdout", "") or ""
         err = getattr(proc, "stderr", "") or ""
@@ -524,18 +455,6 @@ def _txa_dump_smali_err(name: str, stage: str, proc) -> None:
         pass
 
 
-def _dex_has_targets(dex_bytes: bytes) -> bool:
-    return (
-        b"SubscribeProOfHw" in dex_bytes
-        or b"IAPBindPreferences" in dex_bytes
-        or b"com/shantanu/iap/bind/" in dex_bytes
-        or b"vipType" in dex_bytes
-        or b"isVip" in dex_bytes
-        or b"com.android.vending" in dex_bytes
-        or b"INTEGRITY_SERVICE" in dex_bytes
-    )
-
-
 def _process_single_dex(
     name: str,
     dex_bytes: bytes,
@@ -543,9 +462,6 @@ def _process_single_dex(
     smali_jar: Path,
     tmp: Path,
 ) -> tuple[str, Path | None, int, dict[str, int], str | None]:
-    if not _dex_has_targets(dex_bytes):
-        return name, None, 0, {}, None
-
     dp = tmp / name
     dp.write_bytes(dex_bytes)
     sd = tmp / f"s_{dp.stem}"
@@ -556,28 +472,13 @@ def _process_single_dex(
         return name, None, 0, {}, name
 
     hits, st = _patch_smali_tree_complete(sd)
-    if hits == 0:
-        shutil.rmtree(sd, ignore_errors=True)
-        return name, None, 0, st, None
-
     out_dex = tmp / f"{dp.stem}_patched.dex"
     asm = _assemble_dex(smali_jar, sd, out_dex)
+    shutil.rmtree(sd, ignore_errors=True)
     if asm is not None and asm.returncode == 0 and out_dex.is_file():
-        shutil.rmtree(sd, ignore_errors=True)
         return name, out_dex, hits, st, None
 
     _txa_dump_smali_err(name, "smali", asm)
-    retry_cmd = _java_cmd(smali_jar, ["a", str(sd), "-o", str(out_dex)], heap=["-Xms256m", "-Xmx1536m"])
-    try:
-        retry_proc = subprocess.run(retry_cmd, capture_output=True, text=True, timeout=_DEX_TIMEOUT_SEC)
-        if retry_proc.returncode == 0 and out_dex.is_file() and out_dex.stat().st_size > 0:
-            shutil.rmtree(sd, ignore_errors=True)
-            return name, out_dex, hits, st, None
-        _txa_dump_smali_err(name, "smali-retry", retry_proc)
-    except Exception:
-        pass
-
-    shutil.rmtree(sd, ignore_errors=True)
     return name, None, 0, st, name
 
 
@@ -620,13 +521,13 @@ def run_mod(
             "message": f"Valid .apk file not found: {src}",
         }
 
-    _anim(cb, 5, "PREP · loading jars")
+    _anim(cb, 5, "PREP")
     baksmali_jar = _find_jar(("baksmali",))
     smali_jar = TOOLS_DIR / "smali.jar"
     if not smali_jar.is_file():
         smali_jar = _find_jar(("smali",))
 
-    tmp = Path(tempfile.mkdtemp(prefix="txa_inshot_fast_", dir=str(_resolve_tmp_base())))
+    tmp = Path(tempfile.mkdtemp(prefix="txa_inshot_fast_"))
     patched_dex: dict[str, Path] = {}
     total_hits = 0
     stats_total = {"u": 0, "b": 0, "e": 0, "vip": 0, "viptype": 0, "vending": 0, "pi": 0, "files": 0}
@@ -661,9 +562,9 @@ def run_mod(
                     for k, v in st.items():
                         stats_total[k] = stats_total.get(k, 0) + v
                 pct = 10 + int(76 * completed / total_dex)
-                _anim(cb, pct, f"DEX {completed}/{total_dex} · {total_hits} hits")
+                _anim(cb, pct, f"DEX {completed}/{total_dex} · hits {total_hits}")
 
-        _anim(cb, 88, "PACK · writing apk")
+        _anim(cb, 88, "PACK")
         out_apk = dst_dir / f"{src.stem}_unsigned_mod.apk"
         stage_apk = tmp / "stage_unsigned_mod.apk"
 
@@ -692,7 +593,7 @@ def run_mod(
                 else:
                     _write_once(fn, zin.read(fn))
 
-        _anim(cb, 95, "ALIGN · zipalign 4")
+        _anim(cb, 95, "ALIGN")
         opt_ok, opt_mode = _optimize_apk(stage_apk, out_apk, tmp)
         sha256 = hashlib.sha256(out_apk.read_bytes()).hexdigest()
         _anim(cb, 100, f"DONE · {total_hits} hits", done=True)
