@@ -62,7 +62,7 @@ TOOLS_DIR = _resolve_tools_dir(REPO_ROOT)
 DEFAULT_OUT_DIR = _resolve_default_out_dir(REPO_ROOT)
 PACKAGE_NAME = "com.camerasideas.instashot"
 
-INSHOT_APK_ONLY_MESSAGE = "Apks not supported. Please Inter Apk path."
+INSHOT_APK_ONLY_MESSAGE = "Apks not supported. Please enter an .apk file path."
 
 _JAVA_HEAP = os.environ.get("TXA_JAVA_HEAP", "-Xms128m -Xmx1024m").split()
 _DEX_TIMEOUT_SEC = float(os.environ.get("TXA_DEX_TIMEOUT_SEC", "600"))
@@ -453,7 +453,18 @@ def _patch_smali_tree_complete(smali_dir: Path) -> tuple[int, dict[str, int]]:
                 head = fp.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
-            if any(k in head for k in ("SubscribeProOfHw", "IAPBindPreferences", "com/shantanu/iap/bind/", "com.android.vending", "isVip", "vipType:I", "INTEGRITY_SERVICE")):
+            if any(
+                k in head
+                for k in (
+                    "SubscribeProOfHw",
+                    "IAPBindPreferences",
+                    "com/shantanu/iap/bind/",
+                    "com.android.vending",
+                    "isVip",
+                    "vipType:I",
+                    "INTEGRITY_SERVICE",
+                )
+            ):
                 total_hits += _patch_smali_file(fp, stats)
     return total_hits, stats
 
@@ -551,11 +562,23 @@ def _process_single_dex(
 
     out_dex = tmp / f"{dp.stem}_patched.dex"
     asm = _assemble_dex(smali_jar, sd, out_dex)
-    shutil.rmtree(sd, ignore_errors=True)
     if asm is not None and asm.returncode == 0 and out_dex.is_file():
+        shutil.rmtree(sd, ignore_errors=True)
         return name, out_dex, hits, st, None
 
     _txa_dump_smali_err(name, "smali", asm)
+    # Retry once with higher heap before marking as skipped
+    retry_cmd = _java_cmd(smali_jar, ["a", str(sd), "-o", str(out_dex)], heap=["-Xms256m", "-Xmx1536m"])
+    try:
+        retry_proc = subprocess.run(retry_cmd, capture_output=True, text=True, timeout=_DEX_TIMEOUT_SEC)
+        if retry_proc.returncode == 0 and out_dex.is_file() and out_dex.stat().st_size > 0:
+            shutil.rmtree(sd, ignore_errors=True)
+            return name, out_dex, hits, st, None
+        _txa_dump_smali_err(name, "smali-retry", retry_proc)
+    except Exception:
+        pass
+
+    shutil.rmtree(sd, ignore_errors=True)
     return name, None, 0, st, name
 
 
