@@ -92,7 +92,7 @@ def _txa_show_inshot_box() -> None:
 
     msg = (
         "Convert InShot from APKS to APK using MT Manager with Auto Sign OFF, "
-        "then select the target app, open Function -> Kill Signature, and keep Enhanced Version ON."
+        "Then select the target app, open Function -> Kill Signature, and keep Enhanced Version ON."
     )
     words = msg.split()
     lines: list[str] = []
